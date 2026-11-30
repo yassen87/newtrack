@@ -430,12 +430,8 @@ function recordFailedLogin(ip) {
 }
 
 /* =========================================================================
- * Static & Public Landing Page (GET / & GET /style.css)
+ * Root & Public Status
  * ========================================================================= */
-app.get('/style.css', (req, res) => {
-  res.sendFile(path.join(__dirname, 'style.css'));
-});
-
 app.get('/api/public-status', (req, res) => {
   res.json({
     brand: 'New Track Printing Press',
@@ -453,13 +449,11 @@ app.get('/', (req, res) => {
       service: 'whatsapp-bot-server',
       bot: botState.ready ? 'operational' : botState.state,
       ready: botState.ready,
-      website: 'under_construction',
       time: new Date().toISOString(),
     });
   }
 
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(renderLandingPage());
+  return res.redirect('/admin');
 });
 
 /* =========================================================================
@@ -637,93 +631,67 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function renderLandingPage() {
-  const year = new Date().getFullYear();
-  const encodedMsg = encodeURIComponent('مرحباً مطبعة New Track، أود الاستفسار عن خدمات الطباعة.');
-  const whatsappUrl = PUBLIC_WHATSAPP
-    ? `https://wa.me/${PUBLIC_WHATSAPP}?text=${encodedMsg}`
-    : `https://wa.me/?text=${encodedMsg}`;
-
-  return `<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>مطبعة نيو تراك (New Track) — نظام بوت واتساب | الموقع قيد الإنشاء</title>
-  <meta name="robots" content="noindex, follow">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
-</head>
-<body>
-  <div class="page-wrapper">
-    <header class="masthead">
-      <div class="brand">
-        <span class="registration-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <circle cx="12" cy="12" r="6.5"></circle>
-            <line x1="12" y1="2" x2="12" y2="22"></line>
-            <line x1="2" y1="12" x2="22" y2="12"></line>
-          </svg>
-        </span>
-        <div class="brand-titles">
-          <span class="brand-en" dir="ltr">New Track</span>
-          <span class="brand-ar">مطبعة نيو تراك</span>
-        </div>
-      </div>
-
-      <div class="service-meta" role="status">
-        ${
-          botState.ready
-            ? '<span class="status-led" aria-hidden="true"></span><span>خادم بوت واتساب: متصل ونشط</span>'
-            : '<span>خادم بوت واتساب: قيد التجهيز</span>'
-        }
-      </div>
-    </header>
-
-    <main>
-      <section class="press-sheet">
-        <span class="crop-mark crop-tl" aria-hidden="true"></span>
-        <span class="crop-mark crop-tr" aria-hidden="true"></span>
-        <span class="crop-mark crop-bl" aria-hidden="true"></span>
-        <span class="crop-mark crop-br" aria-hidden="true"></span>
-
-        <div class="sheet-header-row">
-          <span class="sheet-kicker">منصة الربط والخدمات الرقمية</span>
-          <div class="cmyk-bar" aria-hidden="true">
-            <span class="cmyk-swatch c"></span>
-            <span class="cmyk-swatch m"></span>
-            <span class="cmyk-swatch y"></span>
-            <span class="cmyk-swatch k"></span>
-          </div>
-        </div>
-
-        <h1 class="hero-heading">الموقع الإلكتروني قيد الإنشاء</h1>
-        <p class="hero-lead">
-          مرحباً بكم في الخادم الرسمي الخاص بـ <strong>مطبعة نيو تراك (<span class="en-inline" dir="ltr">New Track</span>)</strong>.
-          هذا النطاق مخصّص لتشغيل وربط <strong>نظام إشعارات وبوت واتساب</strong> الخاص بالمطبعة لمتابعة أوامر الشغل وكشوف الحسابات آلياً.
-        </p>
-
-        <div class="action-row">
-          <a href="${escapeHtml(whatsappUrl)}" class="btn-whatsapp" target="_blank" rel="noopener noreferrer">
-            <span>تواصل عبر واتساب المطبعة</span>
-          </a>
-          <a href="/admin" style="color: var(--ink-secondary); font-size: 0.9rem; text-decoration: none; font-weight: 600;">
-            لوحة تحكم البوت &larr;
-          </a>
-        </div>
-      </section>
-    </main>
-
-    <footer class="colophon">
-      <span>© ${year} مطبعة نيو تراك — جميع الحقوق محفوظة</span>
-      <span class="colophon-en" dir="ltr">New Track Printing Press · WhatsApp Service</span>
-    </footer>
-  </div>
-</body>
-</html>`;
-}
+const BASE_STYLES = `
+  :root {
+    --bg-canvas: hsl(38, 26%, 95%);
+    --bg-sheet: hsl(40, 33%, 98.5%);
+    --bg-subtle: hsl(38, 20%, 93%);
+    --ink-primary: hsl(216, 28%, 12%);
+    --ink-secondary: hsl(216, 14%, 34%);
+    --ink-muted: hsl(216, 10%, 50%);
+    --ink-hairline: hsla(216, 20%, 15%, 0.12);
+    --whatsapp-accent: hsl(152, 62%, 29%);
+    --whatsapp-accent-hover: hsl(152, 65%, 23%);
+    --cmyk-c: hsl(195, 85%, 42%);
+    --cmyk-m: hsl(338, 78%, 48%);
+    --cmyk-y: hsl(45, 92%, 48%);
+    --cmyk-k: hsl(216, 28%, 14%);
+    --font-ar: 'IBM Plex Sans Arabic', system-ui, -apple-system, sans-serif;
+    --font-en: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --shadow-sheet: 0 1px 2px hsla(216, 28%, 12%, 0.04), 0 12px 32px -8px hsla(216, 28%, 12%, 0.08);
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100dvh; background-color: var(--bg-canvas); color: var(--ink-primary);
+    font-family: var(--font-ar); line-height: 1.7; display: flex; flex-direction: column;
+  }
+  .page-wrapper {
+    width: min(100% - 2rem, 54rem); margin-inline: auto; padding-block: 2rem;
+    flex: 1; display: flex; flex-direction: column; gap: 1.75rem;
+  }
+  .masthead {
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    padding-bottom: 1.15rem; border-bottom: 1px solid var(--ink-hairline); flex-wrap: wrap;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 0.85rem; text-decoration: none; color: inherit; }
+  .registration-mark {
+    width: 2.35rem; height: 2.35rem; display: grid; place-items: center;
+    background: var(--ink-primary); color: var(--bg-sheet); border-radius: 6px; font-weight: 700;
+  }
+  .brand-titles { display: flex; flex-direction: column; }
+  .brand-en { font-family: var(--font-en); font-weight: 700; font-size: 1rem; letter-spacing: 0.05em; text-transform: uppercase; }
+  .brand-ar { font-size: 0.84rem; color: var(--ink-secondary); }
+  .press-sheet {
+    background: var(--bg-sheet); border: 1px solid var(--ink-hairline);
+    border-radius: 8px; padding: 2rem; box-shadow: var(--shadow-sheet);
+  }
+  .sheet-header-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1.25rem; }
+  .sheet-kicker { font-size: 0.85rem; font-weight: 600; color: var(--ink-muted); }
+  .cmyk-bar { display: inline-flex; gap: 4px; }
+  .cmyk-swatch { width: 10px; height: 10px; border-radius: 1px; }
+  .cmyk-swatch.c { background: var(--cmyk-c); }
+  .cmyk-swatch.m { background: var(--cmyk-m); }
+  .cmyk-swatch.y { background: var(--cmyk-y); }
+  .cmyk-swatch.k { background: var(--cmyk-k); }
+  .btn-whatsapp {
+    display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
+    background: var(--whatsapp-accent); color: #fff; font-family: var(--font-ar);
+    font-size: 0.96rem; font-weight: 600; padding: 0.78rem 1.4rem; border-radius: 6px;
+    border: none; cursor: pointer; text-decoration: none;
+  }
+  .btn-whatsapp:hover { background: var(--whatsapp-accent-hover); }
+  .btn-whatsapp:disabled { opacity: 0.65; cursor: not-allowed; }
+`;
 
 function renderAdminLoginPage(errorMsg = '') {
   return `<!DOCTYPE html>
@@ -736,8 +704,8 @@ function renderAdminLoginPage(errorMsg = '') {
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
   <style>
+    ${BASE_STYLES}
     .login-box { max-width: 28rem; margin: 2rem auto; width: 100%; }
     .field-label { display: block; font-weight: 600; margin-bottom: 0.5rem; font-size: 0.92rem; }
     .field-input {
@@ -755,7 +723,7 @@ function renderAdminLoginPage(errorMsg = '') {
 <body>
   <div class="page-wrapper">
     <header class="masthead">
-      <a href="/" class="brand">
+      <a href="/admin" class="brand">
         <span class="registration-mark">+</span>
         <div class="brand-titles">
           <span class="brand-en" dir="ltr">New Track</span>
@@ -805,8 +773,8 @@ function renderAdminDashboardPage() {
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
   <style>
+    ${BASE_STYLES}
     .page-wrapper { width: min(100% - 2rem, 66rem); gap: 1.75rem; }
     .grid-2 { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 1.5rem; align-items: start; }
     @media (max-width: 820px) { .grid-2 { grid-template-columns: 1fr; } }
