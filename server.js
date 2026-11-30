@@ -9,7 +9,7 @@ const express = require('express');
 const QRCode = require('qrcode');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
-const PORT = parseInt(process.env.PORT || '3001', 10);
+const PORT = parseInt(process.env.PORT || '3045', 10);
 const HOST = process.env.HOST || '127.0.0.1';
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'NewTrack@2026!Admin';
 const API_KEY = process.env.API_KEY || 'nt_live_9f8d7e6c5b4a3210_printhub_secret';

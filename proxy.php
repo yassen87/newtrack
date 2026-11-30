@@ -6,7 +6,7 @@
  */
 function proxyToWhatsappNode($targetPath)
 {
-    $port = 3001;
+    $port = 3045;
     $envFile = __DIR__ . '/.env';
     if (is_file($envFile)) {
         $lines = @file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
