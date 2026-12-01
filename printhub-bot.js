@@ -21,16 +21,16 @@ const PRINT_TYPES = {
 };
 
 const ORDER_STATUSES = {
-  1: 'جديد (قيد المراجعة)',
-  2: 'قيد التنفيذ والطباعة',
-  3: 'مكتمل وجاهز للتسليم ✅',
+  1: 'جديد',
+  2: 'قيد الطباعة',
+  3: 'مكتمل وجاهز للاستلام ✅',
   4: 'تم التسليم ✅',
 };
 
 const ITEM_STATUSES = {
-  1: '⏳ قيد الانتظار (لم تبدأ الطباعة بعد)',
-  2: '🖨️ جاري الطباعة حالياً',
-  3: '✅ تم الانتهاء من الطباعة',
+  1: '⏳ انتظار',
+  2: '🖨️ جاري الطباعة',
+  3: '✅ منتهي',
 };
 
 let pool = null;
@@ -238,8 +238,8 @@ function detectIntents(rawText) {
  * ========================================================================= */
 function buildWelcomeReply(client) {
   return [
-    `مرحباً أ/ *${client.display_name}* في *مطبعة نيو تراك (New Track)* 🖨️`,
-    'تم استلام رسالتكم بنجاح، وسيتواصل معكم أحد ممثلي خدمة العملاء للرد عليكم في أقرب وقت ممكن. 🌟',
+    `أهلاً أ/ *${client.display_name}* في *مطبعة نيو تراك* 🖨️`,
+    'تم استلام رسالتك، وسيرد عليك أحد ممثلي خدمة العملاء في أقرب وقت.',
   ].join('\n');
 }
 
@@ -292,23 +292,19 @@ async function buildOrderStatusReply(client) {
 
     if (lastDelivered && lastDelivered.length > 0) {
       const recentList = lastDelivered
-        .map((o) => `• أمر شغل *#${o.id}* (${formatDateOnly(o.created_at)}) — تم التسليم ✅`)
+        .map((o) => `• أمر *#${o.id}* (${formatDateOnly(o.created_at)}) — تم التسليم ✅`)
         .join('\n');
 
       return [
-        `مرحباً أ/ *${client.display_name}* 🖨️`,
-        'لا توجد أوامر شغل قيد الطباعة أو الانتظار حالياً، وجميع أوامركم السابقة تم الانتهاء منها وتسليمها:',
-        '━━━━━━━━━━━━━━━━━━',
+        `أهلاً أ/ *${client.display_name}* 🖨️`,
+        'لا توجد أوامر قيد الطباعة حالياً، وآخر أوامرك:',
         recentList,
-        '━━━━━━━━━━━━━━━━━━',
-        'وسيتواصل معكم أحد ممثلي خدمة العملاء في أقرب وقت لأي استفسار إضافي. 🌟',
       ].join('\n');
     }
 
     return [
-      `مرحباً أ/ *${client.display_name}* 🖨️`,
-      'لا توجد أوامر شغل مسجلة قيد التنفيذ حالياً على حسابكم.',
-      'وسيتواصل معكم أحد ممثلي خدمة العملاء للرد عليكم في أقرب وقت. 🌟',
+      `أهلاً أ/ *${client.display_name}* 🖨️`,
+      'لا توجد أوامر شغل قيد التنفيذ حالياً، وسيرد عليك أحد ممثلي خدمة العملاء قريباً.',
     ].join('\n');
   }
 
@@ -330,36 +326,27 @@ async function buildOrderStatusReply(client) {
   }
 
   const lines = [
-    `مرحباً أ/ *${client.display_name}* 🖨️`,
-    'فيما يلي حالة أوامر الشغل والأصناف الحالية الخاصة بكم في *مطبعة نيو تراك*:',
+    `🖨️ *مطبعة نيو تراك* — أهلاً أ/ *${client.display_name}*`,
+    'حالة أوامر الشغل الحالية:',
   ];
 
   for (const order of activeOrders) {
     const orderItems = itemsByOrder[order.id] || [];
     const totalCount = orderItems.length;
     const finishedCount = orderItems.filter((i) => Number(i.status) >= 3).length;
-    const printingCount = orderItems.filter((i) => Number(i.status) === 2).length;
 
-    lines.push('━━━━━━━━━━━━━━━━━━');
-    lines.push(`📋 *أمر شغل رقم #${order.id}* (${formatDateOnly(order.created_at)})`);
-    lines.push(`📌 *الحالة العامة:* ${ORDER_STATUSES[Number(order.status)] || '-'}`);
-    if (totalCount > 0) {
-      lines.push(`📊 *التقدم:* تم الانتهاء من ${finishedCount} من أصل ${totalCount} أصناف` + (printingCount > 0 ? ` (وجاري طباعة ${printingCount})` : ''));
-    }
+    lines.push(
+      `\n📋 *أمر #${order.id}* (${ORDER_STATUSES[Number(order.status)] || '-'}` +
+        (totalCount > 0 ? ` — منجز ${finishedCount}/${totalCount}` : '') +
+        ')'
+    );
 
     for (const item of orderItems) {
       const pt = PRINT_TYPES[Number(item.print_type)] || '-';
       const st = ITEM_STATUSES[Number(item.status)] || 'قيد المتابعة';
-      const mat = item.material_title || '-';
-      lines.push(
-        `  🔹 *${item.title || 'صنف'}* (${pt} — ${mat} | ${formatNum(item.height)}×${formatNum(item.width)} × عدد ${formatNum(item.quantity)})\n` +
-          `      الحالة: *${st}*`
-      );
+      lines.push(`• *${item.title || 'صنف'}* (${pt} × ${formatNum(item.quantity)}) — ${st}`);
     }
   }
-
-  lines.push('━━━━━━━━━━━━━━━━━━');
-  lines.push('نسعد دائماً بخدمتكم في *مطبعة نيو تراك* 🌟');
 
   return lines.join('\n');
 }
@@ -628,35 +615,28 @@ async function generateStatementPdfBase64(pupBrowser, client, rows) {
 }
 
 function buildStatementCaption(client) {
-  const todayStr = formatDateOnly(new Date());
   return [
-    '🖨️ *مطبعة نيو تراك (New Track)*',
-    `مرحباً أ/ *${client.display_name}*`,
-    'مرفق لسيادتكم كشف الحساب التفصيلي بصيغة PDF 📄',
-    `• الرصيد الحالي: *${formatMoney(client.balance)} ج.م*`,
-    `• تاريخ إصدار الكشف: ${todayStr}`,
+    '🖨️ *مطبعة نيو تراك*',
+    `أهلاً أ/ *${client.display_name}*`,
+    `مرفق كشف الحساب PDF 📄 | الرصيد: *${formatMoney(client.balance)} ج.م*`,
   ].join('\n');
 }
 
 function buildStatementTextFallback(client, rows) {
-  const recent = rows.slice(0, 12);
+  const recent = rows.slice(0, 10);
   const lines = [
-    '🖨️ *مطبعة نيو تراك (New Track) — كشف حساب*',
-    `العميل: *${client.display_name}*`,
-    `• الرصيد الحالي: *${formatMoney(client.balance)} ج.م*`,
-    '━━━━━━━━━━━━━━━━━━',
-    '*أحدث الحركات:*',
+    `🖨️ *مطبعة نيو تراك* — كشف حساب أ/ *${client.display_name}*`,
+    `الرصيد الحالي: *${formatMoney(client.balance)} ج.م*`,
   ];
 
   for (const r of recent) {
     if (r.amount != null) {
-      lines.push(`• ${formatDateOnly(r.created_at)} | دفعة: ${r.title || '-'} — *+${formatMoney(r.amount)} ج.م*`);
+      lines.push(`• ${formatDateOnly(r.created_at)} | دفعة: *+${formatMoney(r.amount)} ج.م*`);
     } else {
-      lines.push(`• ${formatDateOnly(r.created_at)} | أمر #${r.order_id}: ${r.title || '-'} — *${formatMoney(r.total)} ج.م*`);
+      lines.push(`• ${formatDateOnly(r.created_at)} | أمر #${r.order_id} (${r.title || '-'}) — *${formatMoney(r.total)} ج.م*`);
     }
   }
 
-  lines.push('━━━━━━━━━━━━━━━━━━');
   return lines.join('\n');
 }
 
