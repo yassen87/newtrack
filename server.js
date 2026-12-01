@@ -18,6 +18,14 @@ const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toSt
 const PUBLIC_WHATSAPP = (process.env.WHATSAPP_NUMBER || '').replace(/\D+/g, '');
 const AUTO_REPLY_ENABLED = process.env.AUTO_REPLY_ENABLED !== 'false';
 
+// إعدادات تنظيم الإرسال وحماية حساب الواتساب من التقييد عند تعدد الأجهزة
+const SEND_MIN_DELAY_MS = Math.max(2000, parseInt(process.env.SEND_MIN_DELAY_MS || '6000', 10));
+const SEND_MAX_DELAY_MS = Math.max(SEND_MIN_DELAY_MS + 1000, parseInt(process.env.SEND_MAX_DELAY_MS || '12000', 10));
+const SEND_PDF_EXTRA_DELAY_MS = Math.max(0, parseInt(process.env.SEND_PDF_EXTRA_DELAY_MS || '4000', 10));
+const SEND_BATCH_SIZE = Math.max(5, parseInt(process.env.SEND_BATCH_SIZE || '15', 10));
+const SEND_BATCH_PAUSE_MS = Math.max(15000, parseInt(process.env.SEND_BATCH_PAUSE_MS || '50000', 10));
+const SEND_MAX_PER_HOUR = Math.max(20, parseInt(process.env.SEND_MAX_PER_HOUR || '120', 10));
+
 process.env.TZ = process.env.TZ || 'Africa/Cairo';
 
 const app = express();
@@ -277,16 +285,172 @@ function normalizePhone(rawPhone) {
   return digits;
 }
 
-let sendQueue = Promise.resolve();
+/* =========================================================================
+ * Anti-Ban Paced Delivery Queue (تنظيم الإرسال بين الأجهزة وحماية الحساب)
+ * ========================================================================= */
+const pendingJobs = [];
+const sentTimestamps = []; // سجل توقيتات الإرسال خلال آخر ساعة
+const recentFingerprints = new Map(); // منع تكرار نفس الرسالة خلال 30 ثانية
+let isProcessingQueue = false;
+let batchSentCounter = 0;
+let lastSentRecipient = null;
+let queueStatusText = 'جاهز (الطابور فارغ)';
+let nextSendAt = 0;
+let totalSentSinceBoot = 0;
 
-function enqueueSend(taskFn) {
-  const next = sendQueue.then(async () => {
-    const res = await taskFn();
-    await new Promise((r) => setTimeout(r, 250));
-    return res;
-  });
-  sendQueue = next.catch(() => {});
-  return next;
+function randomInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function pruneHourlyHistory() {
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  while (sentTimestamps.length > 0 && sentTimestamps[0] < cutoff) {
+    sentTimestamps.shift();
+  }
+}
+
+function getQueueStats() {
+  pruneHourlyHistory();
+  return {
+    pending: pendingJobs.length,
+    processing: isProcessingQueue,
+    sentLastHour: sentTimestamps.length,
+    maxPerHour: SEND_MAX_PER_HOUR,
+    totalSentSinceBoot,
+    statusText: queueStatusText,
+    minDelaySec: Math.round(SEND_MIN_DELAY_MS / 1000),
+    maxDelaySec: Math.round(SEND_MAX_DELAY_MS / 1000),
+    batchSize: SEND_BATCH_SIZE,
+    nextSendInSec: nextSendAt > Date.now() ? Math.ceil((nextSendAt - Date.now()) / 1000) : 0,
+  };
+}
+
+function isDuplicateRecent(recipientKey, contentPreview) {
+  const now = Date.now();
+  for (const [k, ts] of recentFingerprints.entries()) {
+    if (now - ts > 30000) recentFingerprints.delete(k);
+  }
+  const hash = crypto
+    .createHash('sha1')
+    .update(`${recipientKey}|${String(contentPreview || '').slice(0, 300)}`)
+    .digest('hex');
+
+  if (recentFingerprints.has(hash)) {
+    return true;
+  }
+  recentFingerprints.set(hash, now);
+  return false;
+}
+
+function pickNextFairJobIndex() {
+  if (pendingJobs.length <= 1 || !lastSentRecipient) return 0;
+  // اختيار رسالة لعميل مختلف عن آخر عميل تم الإرسال له لتوزيع الحمل بشكل طبيعي
+  const diffIdx = pendingJobs.findIndex((job) => job.recipientKey !== lastSentRecipient);
+  return diffIdx !== -1 ? diffIdx : 0;
+}
+
+async function sleepInterruptible(ms) {
+  if (ms <= 0) return;
+  nextSendAt = Date.now() + ms;
+  await new Promise((r) => setTimeout(r, ms));
+  nextSendAt = 0;
+}
+
+async function processDeliveryQueue() {
+  if (isProcessingQueue) return;
+  isProcessingQueue = true;
+
+  try {
+    while (pendingJobs.length > 0) {
+      // انتظار جاهزية اتصال الواتساب
+      if (!botState.ready || !client) {
+        queueStatusText = 'متوقف مؤقتاً — بانتظار اتصال الواتساب';
+        await sleepInterruptible(4000);
+        continue;
+      }
+
+      // فحص الحد الأقصى للإرسال في الساعة لحماية الحساب من التقييد
+      pruneHourlyHistory();
+      if (sentTimestamps.length >= SEND_MAX_PER_HOUR) {
+        const waitMs = Math.max(5000, sentTimestamps[0] + 60 * 60 * 1000 - Date.now() + 2000);
+        queueStatusText = `تهدئة تلقائية (تم بلوغ حد ${SEND_MAX_PER_HOUR} رسالة/ساعة)`;
+        addLog('حماية الحساب', `تهدئة تلقائية لمدة ${Math.ceil(waitMs / 1000)} ثانية للحفاظ على الحد الآمن بالساعة`, '-', 'warning');
+        await sleepInterruptible(Math.min(waitMs, 60000));
+        continue;
+      }
+
+      // فترة راحة طبيعية بعد كل دفعة متتالية (مثلاً كل 15 رسالة)
+      if (batchSentCounter >= SEND_BATCH_SIZE) {
+        const pauseMs = randomInt(SEND_BATCH_PAUSE_MS, SEND_BATCH_PAUSE_MS + 15000);
+        queueStatusText = `فترة تهدئة بعد دفعة (${SEND_BATCH_SIZE} رسالة) لمدة ${Math.round(pauseMs / 1000)} ثانية`;
+        addLog('حماية الحساب', queueStatusText, '-', 'info');
+        batchSentCounter = 0;
+        await sleepInterruptible(pauseMs);
+        continue;
+      }
+
+      const idx = pickNextFairJobIndex();
+      const job = pendingJobs.splice(idx, 1)[0];
+      if (!job) continue;
+
+      queueStatusText = `جاري إرسال (${job.label}) — متبقي بالطابور: ${pendingJobs.length}`;
+
+      try {
+        const result = await withAutoRecovery(async () => job.taskFn());
+        sentTimestamps.push(Date.now());
+        totalSentSinceBoot += 1;
+        batchSentCounter += 1;
+        lastSentRecipient = job.recipientKey || null;
+        if (job.resolve) job.resolve(result);
+      } catch (err) {
+        if (job.retries < 1 && isRecoverableFrameError(err)) {
+          job.retries += 1;
+          pendingJobs.push(job);
+          addLog('إعادة محاولة', `إعادة جدولة (${job.label}) بعد استعادة الإطار`, job.recipientKey || '-', 'warning');
+        } else {
+          addLog(job.label || 'إرسال', err.message, job.recipientKey || '-', 'error');
+          if (job.reject) job.reject(err);
+        }
+      }
+
+      // فاصل زمني عشوائي طبيعي بين كل رسالة والتي تليها إذا كان هناك رسائل أخرى في الطابور
+      if (pendingJobs.length > 0) {
+        const baseDelay = randomInt(SEND_MIN_DELAY_MS, SEND_MAX_DELAY_MS);
+        const extraDelay = job.isPdf ? randomInt(SEND_PDF_EXTRA_DELAY_MS, SEND_PDF_EXTRA_DELAY_MS + 2000) : 0;
+        const totalDelay = baseDelay + extraDelay;
+        queueStatusText = `انتظار آمن (${Math.round(totalDelay / 1000)} ث) قبل الرسالة التالية — متبقي: ${pendingJobs.length}`;
+        await sleepInterruptible(totalDelay);
+      }
+    }
+  } finally {
+    isProcessingQueue = false;
+    nextSendAt = 0;
+    queueStatusText = 'جاهز (الطابور فارغ)';
+  }
+}
+
+function enqueuePacedJob({ recipientKey, label, isPdf = false, taskFn, waitForResult = false }) {
+  if (waitForResult) {
+    return new Promise((resolve, reject) => {
+      pendingJobs.push({ recipientKey, label, isPdf, taskFn, retries: 0, resolve, reject });
+      processDeliveryQueue();
+    });
+  }
+
+  pendingJobs.push({ recipientKey, label, isPdf, taskFn, retries: 0, resolve: null, reject: null });
+  const position = pendingJobs.length;
+  const avgSec = Math.round((SEND_MIN_DELAY_MS + SEND_MAX_DELAY_MS) / 2000);
+  processDeliveryQueue();
+  return {
+    queued: true,
+    queuePosition: position,
+    estimatedDelaySeconds: Math.max(0, (position - 1) * avgSec),
+  };
+}
+
+// متوافق مع الاستدعاءات الداخلية للبوت التلقائي
+function enqueueSend(taskFn, recipientKey = '-', label = 'رد تلقائي', isPdf = false) {
+  return enqueuePacedJob({ recipientKey, label, isPdf, taskFn, waitForResult: false });
 }
 
 function isRecoverableFrameError(err) {
@@ -340,42 +504,88 @@ async function resolveWhatsAppChatId(rawPhone) {
   return { chatId: numberId._serialized, digits };
 }
 
-async function sendTextMessage(rawPhone, message) {
-  return enqueueSend(() =>
-    withAutoRecovery(async () => {
-      const { chatId, digits } = await resolveWhatsAppChatId(rawPhone);
-      const sent = await client.sendMessage(chatId, String(message), { sendSeen: false });
-      addLog('رسالة نصية', 'تم إرسال الرسالة بنجاح', digits, 'success');
-      return { messageId: sent?.id?._serialized || null, phone: digits };
-    })
-  );
+async function sendTextMessage(rawPhone, message, { waitForResult = true } = {}) {
+  const digits = normalizePhone(rawPhone);
+  if (!digits || digits.length < 8) {
+    throw new Error('رقم الهاتف غير صالح');
+  }
+  if (!client || !botState.ready) {
+    throw new Error('الواتساب غير متصل حالياً — يرجى فتح صفحة الإدارة ومسح الـ QR Code أولاً');
+  }
+
+  if (!waitForResult && isDuplicateRecent(digits, `text:${message}`)) {
+    addLog('منع تكرار', 'تم تجاهل إرسال مكرر لنفس الرسالة خلال 30 ثانية', digits, 'info');
+    return { phone: digits, queued: false, deduplicated: true };
+  }
+
+  const taskFn = async () => {
+    const { chatId } = await resolveWhatsAppChatId(digits);
+    try {
+      const chat = await client.getChatById(chatId);
+      if (chat && typeof chat.sendStateTyping === 'function') {
+        await chat.sendStateTyping();
+        await new Promise((r) => setTimeout(r, randomInt(1200, 2200)));
+        if (typeof chat.clearState === 'function') await chat.clearState();
+      }
+    } catch (_) {}
+
+    const sent = await client.sendMessage(chatId, String(message), { sendSeen: false });
+    addLog('رسالة نصية', 'تم إرسال الرسالة بنجاح (عبر منظم الإرسال)', digits, 'success');
+    return { messageId: sent?.id?._serialized || null, phone: digits };
+  };
+
+  if (waitForResult) {
+    return enqueuePacedJob({ recipientKey: digits, label: 'رسالة نصية', isPdf: false, taskFn, waitForResult: true });
+  }
+
+  const queueInfo = enqueuePacedJob({ recipientKey: digits, label: 'رسالة نصية', isPdf: false, taskFn, waitForResult: false });
+  addLog('جدولة إرسال', `تمت إضافة رسالة نصية للطابور الآمن (الترتيب #${queueInfo.queuePosition})`, digits, 'info');
+  return { phone: digits, ...queueInfo };
 }
 
-async function sendPdfDocument(rawPhone, fileBase64, filename, caption = '') {
-  return enqueueSend(() =>
-    withAutoRecovery(async () => {
-      const { chatId, digits } = await resolveWhatsAppChatId(rawPhone);
+async function sendPdfDocument(rawPhone, fileBase64, filename, caption = '', { waitForResult = false } = {}) {
+  const digits = normalizePhone(rawPhone);
+  if (!digits || digits.length < 8) {
+    throw new Error('رقم الهاتف غير صالح');
+  }
+  if (!client || !botState.ready) {
+    throw new Error('الواتساب غير متصل حالياً — يرجى فتح صفحة الإدارة ومسح الـ QR Code أولاً');
+  }
 
-      const cleanBase64 = String(fileBase64 || '').replace(/^data:application\/pdf;base64,/i, '').trim();
-      if (!cleanBase64) {
-        throw new Error('محتوى ملف الـ PDF فارغ');
-      }
+  const cleanBase64 = String(fileBase64 || '').replace(/^data:application\/pdf;base64,/i, '').trim();
+  if (!cleanBase64) {
+    throw new Error('محتوى ملف الـ PDF فارغ');
+  }
 
-      const safeFilename = (filename || 'statement.pdf').endsWith('.pdf')
-        ? filename
-        : `${filename}.pdf`;
+  const safeFilename = (filename || 'statement.pdf').endsWith('.pdf')
+    ? filename
+    : `${filename}.pdf`;
 
-      const media = new MessageMedia('application/pdf', cleanBase64, safeFilename);
-      const options = { sendSeen: false };
-      if (caption && String(caption).trim() !== '') {
-        options.caption = String(caption).trim();
-      }
+  if (!waitForResult && isDuplicateRecent(digits, `pdf:${safeFilename}:${cleanBase64.slice(0, 120)}`)) {
+    addLog('منع تكرار', `تم تجاهل إرسال مكرر لملف (${safeFilename}) خلال 30 ثانية`, digits, 'info');
+    return { phone: digits, queued: false, deduplicated: true };
+  }
 
-      const sent = await client.sendMessage(chatId, media, options);
-      addLog('ملف PDF', `تم إرسال الملف (${safeFilename}) بنجاح`, digits, 'success');
-      return { messageId: sent?.id?._serialized || null, phone: digits };
-    })
-  );
+  const taskFn = async () => {
+    const { chatId } = await resolveWhatsAppChatId(digits);
+    const media = new MessageMedia('application/pdf', cleanBase64, safeFilename);
+    const options = { sendSeen: false };
+    if (caption && String(caption).trim() !== '') {
+      options.caption = String(caption).trim();
+    }
+
+    const sent = await client.sendMessage(chatId, media, options);
+    addLog('ملف PDF', `تم إرسال الملف (${safeFilename}) بنجاح (عبر منظم الإرسال)`, digits, 'success');
+    return { messageId: sent?.id?._serialized || null, phone: digits };
+  };
+
+  if (waitForResult) {
+    return enqueuePacedJob({ recipientKey: digits, label: 'ملف PDF', isPdf: true, taskFn, waitForResult: true });
+  }
+
+  const queueInfo = enqueuePacedJob({ recipientKey: digits, label: 'ملف PDF', isPdf: true, taskFn, waitForResult: false });
+  addLog('جدولة PDF', `تمت إضافة الملف (${safeFilename}) للطابور الآمن (الترتيب #${queueInfo.queuePosition})`, digits, 'info');
+  return { phone: digits, ...queueInfo };
 }
 
 /* =========================================================================
@@ -464,12 +674,15 @@ async function handleIncomingMessage(msg) {
   if (asksOrderStatus) {
     const statusReply = await printhubBot.buildOrderStatusReply(registeredClient);
     if (statusReply) {
-      await enqueueSend(() =>
-        withAutoRecovery(async () => {
+      enqueueSend(
+        async () => {
           await client.sendMessage(from, statusReply, { sendSeen: false });
-        })
+          addLog('رد تلقائي (حالة الشغل)', `تم إرسال حالة أوامر الشغل للعميل: ${registeredClient.display_name}`, displayPhone, 'success');
+        },
+        displayPhone,
+        'رد تلقائي (حالة الشغل)',
+        false
       );
-      addLog('رد تلقائي (حالة الشغل)', `تم إرسال حالة أوامر الشغل للعميل: ${registeredClient.display_name}`, displayPhone, 'success');
     }
   }
 
@@ -483,8 +696,8 @@ async function handleIncomingMessage(msg) {
     const todayStr = new Date().toISOString().slice(0, 10);
     const filename = `كشف-حساب-${safeClientName || registeredClient.id}-${todayStr}.pdf`;
 
-    await enqueueSend(() =>
-      withAutoRecovery(async () => {
+    enqueueSend(
+      async () => {
         try {
           const pdfBase64 = await printhubBot.generateStatementPdfBase64(
             client.pupBrowser,
@@ -499,7 +712,10 @@ async function handleIncomingMessage(msg) {
           const fallbackText = printhubBot.buildStatementTextFallback(registeredClient, rows);
           await client.sendMessage(from, fallbackText, { sendSeen: false });
         }
-      })
+      },
+      displayPhone,
+      'رد تلقائي (كشف حساب PDF)',
+      true
     );
   }
 
@@ -513,12 +729,15 @@ async function handleIncomingMessage(msg) {
 
     welcomeCooldownMap.set(registeredClient.id, now);
     const welcomeText = printhubBot.buildWelcomeReply(registeredClient);
-    await enqueueSend(() =>
-      withAutoRecovery(async () => {
+    enqueueSend(
+      async () => {
         await client.sendMessage(from, welcomeText, { sendSeen: false });
-      })
+        addLog('ترحيب تلقائي', `تم الترحيب بالعميل المسجل: ${registeredClient.display_name}`, displayPhone, 'success');
+      },
+      displayPhone,
+      'ترحيب تلقائي',
+      false
     );
-    addLog('ترحيب تلقائي', `تم الترحيب بالعميل المسجل: ${registeredClient.display_name}`, displayPhone, 'success');
   }
 }
 
@@ -675,6 +894,7 @@ app.get('/api/status', requireApiKey, (req, res) => {
     connectedNumber: botState.connectedNumber,
     connectedName: botState.connectedName,
     lastError: botState.lastError,
+    queue: getQueueStats(),
   });
 });
 
@@ -689,7 +909,8 @@ app.post('/api/send-message', requireApiKey, async (req, res) => {
   }
 
   try {
-    const result = await sendTextMessage(phone, message);
+    // وضع الرسالة في الطابور الآمن مباشرة لمنع التكدس وحماية الحساب عند ضغط أكثر من جهاز
+    const result = await sendTextMessage(phone, message, { waitForResult: false });
     return res.json({
       success: true,
       ...result,
@@ -718,7 +939,8 @@ app.post('/api/send-pdf', requireApiKey, async (req, res) => {
       phone,
       fileBase64,
       filename || 'كشف-حساب.pdf',
-      caption || ''
+      caption || '',
+      { waitForResult: false }
     );
     return res.json({
       success: true,
@@ -761,6 +983,7 @@ app.get('/admin', async (req, res) => {
       ...botState,
       autoReplyEnabled: AUTO_REPLY_ENABLED,
       dbStatus,
+      queue: getQueueStats(),
       logs: activityLogs,
     });
   }
@@ -1040,6 +1263,22 @@ function renderAdminDashboardPage() {
     .toast-msg {
       margin-top: 0.75rem; padding: 0.65rem 0.9rem; border-radius: 6px; font-size: 0.86rem; display: none;
     }
+    .queue-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.85rem; margin-top: 0.95rem;
+    }
+    @media (max-width: 760px) { .queue-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .queue-stat {
+      background: var(--bg-subtle); border: 1px solid var(--ink-hairline);
+      border-radius: 8px; padding: 0.8rem 0.95rem;
+    }
+    .queue-stat-label { font-size: 0.78rem; color: var(--ink-muted); margin-bottom: 0.25rem; }
+    .queue-stat-val { font-size: 1.2rem; font-weight: 700; color: var(--ink-primary); }
+    .queue-status-line {
+      margin-top: 0.9rem; padding: 0.6rem 0.9rem; border-radius: 6px;
+      background: #fff; border: 1px solid var(--ink-hairline);
+      font-size: 0.88rem; color: var(--ink-secondary);
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;
+    }
   </style>
 </head>
 <body>
@@ -1097,6 +1336,43 @@ function renderAdminDashboardPage() {
           <button type="submit" id="test-btn" class="btn-whatsapp" style="width:100%;">إرسال رسالة تجريبية</button>
         </form>
         <div id="test-feedback" class="toast-msg"></div>
+      </div>
+    </div>
+
+    <!-- منظم الإرسال وحماية الحساب -->
+    <div class="card-box">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+        <div>
+          <h2 style="font-size:1.15rem;">منظم الإرسال وحماية الحساب (Anti-Ban Queue)</h2>
+          <p style="color:var(--ink-secondary); font-size:0.84rem;">
+            يرتب الرسائل والفواتير الواردة من كل الأجهزة في طابور واحد بتوزيع عادل بين العملاء وفواصل زمنية طبيعية لتجنب تقييد رقم الواتساب.
+          </p>
+        </div>
+        <span id="queue-badge" class="badge badge-ready">الطابور فارغ</span>
+      </div>
+
+      <div class="queue-grid">
+        <div class="queue-stat">
+          <div class="queue-stat-label">قيد الانتظار بالطابور</div>
+          <div class="queue-stat-val" id="q-pending">0</div>
+        </div>
+        <div class="queue-stat">
+          <div class="queue-stat-label">المرسل آخر ساعة</div>
+          <div class="queue-stat-val" id="q-hourly">0 / 120</div>
+        </div>
+        <div class="queue-stat">
+          <div class="queue-stat-label">الفاصل العشوائي</div>
+          <div class="queue-stat-val" id="q-delay">6–12 ث</div>
+        </div>
+        <div class="queue-stat">
+          <div class="queue-stat-label">إجمالي المرسل منذ التشغيل</div>
+          <div class="queue-stat-val" id="q-total">0</div>
+        </div>
+      </div>
+
+      <div class="queue-status-line">
+        <span>الحالة الحالية: <strong id="q-status-text">جاهز (الطابور فارغ)</strong></span>
+        <span id="q-next-send" style="color:var(--ink-muted); font-size:0.84rem;"></span>
       </div>
     </div>
 
@@ -1201,6 +1477,42 @@ function renderAdminDashboardPage() {
         badge.className = 'badge badge-init';
         badge.textContent = 'جاري تشغيل المحرك ⏳';
         container.innerHTML = '<p style="color:var(--ink-secondary);">جاري تشغيل متصفح واتساب بالخلفية... يرجى الانتظار لحظات حتى يظهر رمز الـ QR أو يتصل تلقائياً.</p>';
+      }
+
+      if (data.queue) {
+        var q = data.queue;
+        var qBadge = document.getElementById('queue-badge');
+        var qPending = document.getElementById('q-pending');
+        var qHourly = document.getElementById('q-hourly');
+        var qDelay = document.getElementById('q-delay');
+        var qTotal = document.getElementById('q-total');
+        var qStatusText = document.getElementById('q-status-text');
+        var qNextSend = document.getElementById('q-next-send');
+
+        if (qPending) qPending.textContent = String(q.pending || 0);
+        if (qHourly) qHourly.textContent = String(q.sentLastHour || 0) + ' / ' + String(q.maxPerHour || 120);
+        if (qDelay) qDelay.textContent = String(q.minDelaySec || 6) + '–' + String(q.maxDelaySec || 12) + ' ث';
+        if (qTotal) qTotal.textContent = String(q.totalSentSinceBoot || 0);
+        if (qStatusText) qStatusText.textContent = q.statusText || 'جاهز';
+
+        if (qNextSend) {
+          qNextSend.textContent = q.nextSendInSec > 0
+            ? ('الإرسال التالي خلال ' + q.nextSendInSec + ' ثانية')
+            : (q.processing ? 'جاري التنفيذ الآن...' : 'لا توجد رسائل معلقة');
+        }
+
+        if (qBadge) {
+          if ((q.sentLastHour || 0) >= (q.maxPerHour || 120)) {
+            qBadge.className = 'badge badge-err';
+            qBadge.textContent = 'استراحة حد الساعة 🛡️';
+          } else if (q.pending > 0 || q.processing) {
+            qBadge.className = 'badge badge-qr';
+            qBadge.textContent = 'جاري تنظيم الإرسال (' + (q.pending || 0) + ' بالانتظار) ⏳';
+          } else {
+            qBadge.className = 'badge badge-ready';
+            qBadge.textContent = 'جاهز (الطابور فارغ) ✅';
+          }
+        }
       }
 
       var tbody = document.getElementById('logs-body');
