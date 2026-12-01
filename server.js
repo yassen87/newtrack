@@ -521,10 +521,13 @@ async function sendTextMessage(rawPhone, message, { waitForResult = true } = {})
   const taskFn = async () => {
     const { chatId } = await resolveWhatsAppChatId(digits);
     try {
+      if (typeof client.sendPresenceAvailable === 'function') {
+        await client.sendPresenceAvailable().catch(() => {});
+      }
       const chat = await client.getChatById(chatId);
       if (chat && typeof chat.sendStateTyping === 'function') {
         await chat.sendStateTyping();
-        await new Promise((r) => setTimeout(r, randomInt(1200, 2200)));
+        await new Promise((r) => setTimeout(r, randomInt(1600, 2800)));
         if (typeof chat.clearState === 'function') await chat.clearState();
       }
     } catch (_) {}
@@ -592,8 +595,71 @@ async function sendPdfDocument(rawPhone, fileBase64, filename, caption = '', { w
  * Incoming Client Auto-Reply Bot (PrintHub Registered Clients)
  * ========================================================================= */
 const welcomeCooldownMap = new Map();
+const greetingCooldownMap = new Map();
 const lidToPhoneCache = new Map();
 const WELCOME_COOLDOWN_MS = 6 * 60 * 60 * 1000; // ترحيب واحد كل 6 ساعات للرسائل العامة
+const GREETING_COOLDOWN_MS = 20 * 1000; // مهلة قصيرة (20 ثانية) فقط لمنع التكرار اللحظي عند إلقاء التحية
+
+/**
+ * محاكاة سلوك الإنسان الطبيعي في محادثة العميل:
+ * 1) إظهار الحساب "متصل الآن" (Online)
+ * 2) لحظة قراءة قصيرة ثم تعليم الرسالة كمقروءة (Seen)
+ * 3) إظهار "يكتب الآن..." (Typing...) بشكل مستمر في شات العميل قبل إرسال الرد
+ */
+async function simulateHumanTypingForReply(msg, fallbackChatId, typingDurationMs = 4200, readDelayMs = 1200) {
+  const chats = [];
+  try {
+    if (client && typeof client.sendPresenceAvailable === 'function') {
+      await client.sendPresenceAvailable().catch(() => {});
+    }
+
+    if (msg && typeof msg.getChat === 'function') {
+      const primaryChat = await msg.getChat().catch(() => null);
+      if (primaryChat) chats.push(primaryChat);
+    }
+
+    if (fallbackChatId && (!chats[0] || chats[0]?.id?._serialized !== fallbackChatId)) {
+      const altChat = await client.getChatById(fallbackChatId).catch(() => null);
+      if (altChat) chats.push(altChat);
+    }
+
+    if (readDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, readDelayMs));
+    }
+
+    for (const c of chats) {
+      if (typeof c.sendSeen === 'function') {
+        await c.sendSeen().catch(() => {});
+      }
+      if (typeof c.sendStateTyping === 'function') {
+        await c.sendStateTyping().catch(() => {});
+      }
+    }
+
+    // الحفاظ على حالة "يكتب الآن..." نشطة طوال مدة الكتابة الطبيعية
+    let remaining = Math.max(1500, typingDurationMs);
+    while (remaining > 0) {
+      const step = Math.min(2200, remaining);
+      await new Promise((r) => setTimeout(r, step));
+      remaining -= step;
+      if (remaining > 0) {
+        for (const c of chats) {
+          if (typeof c.sendStateTyping === 'function') {
+            await c.sendStateTyping().catch(() => {});
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  return async () => {
+    for (const c of chats) {
+      if (typeof c.clearState === 'function') {
+        await c.clearState().catch(() => {});
+      }
+    }
+  };
+}
 
 async function resolveIncomingSenderPhone(msg) {
   const from = String(msg.from || '');
@@ -666,17 +732,23 @@ async function handleIncomingMessage(msg) {
     return;
   }
 
-  const { asksOrderStatus, asksStatement } = printhubBot.detectIntents(body);
+  const { asksOrderStatus, asksStatement, isSalam, isGreeting } = printhubBot.detectIntents(body);
   const displayPhone = normalizePhone(senderPhone) || senderPhone;
   const targetChatId = from.endsWith('@lid') && displayPhone ? `${displayPhone}@c.us` : from;
 
   // 1) إذا سأل العميل عن حالة الشغل / أوامر الشغل
   if (asksOrderStatus) {
-    const statusReply = await printhubBot.buildOrderStatusReply(registeredClient);
+    const statusReply = await printhubBot.buildOrderStatusReply(registeredClient, { isSalam });
     if (statusReply) {
       enqueueSend(
         async () => {
-          await client.sendMessage(from, statusReply, { sendSeen: false });
+          const typingMs = Math.min(5800, Math.max(3600, statusReply.length * 25));
+          const stopTyping = await simulateHumanTypingForReply(msg, targetChatId, typingMs, randomInt(1000, 1700));
+          try {
+            await client.sendMessage(from, statusReply, { sendSeen: false });
+          } finally {
+            await stopTyping();
+          }
           addLog('رد تلقائي (حالة الشغل)', `تم إرسال حالة أوامر الشغل للعميل: ${registeredClient.display_name}`, displayPhone, 'success');
         },
         displayPhone,
@@ -689,7 +761,7 @@ async function handleIncomingMessage(msg) {
   // 2) إذا سأل العميل عن كشف حسابه أو رصيده
   if (asksStatement) {
     const rows = await printhubBot.fetchStatementRows(registeredClient);
-    const caption = printhubBot.buildStatementCaption(registeredClient);
+    const caption = printhubBot.buildStatementCaption(registeredClient, { isSalam });
     const safeClientName = String(registeredClient.display_name || registeredClient.id)
       .replace(/[^\u0600-\u06FFa-zA-Z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '');
@@ -698,6 +770,7 @@ async function handleIncomingMessage(msg) {
 
     enqueueSend(
       async () => {
+        const stopTyping = await simulateHumanTypingForReply(msg, targetChatId, randomInt(3200, 4600), randomInt(900, 1500));
         try {
           const pdfBase64 = await printhubBot.generateStatementPdfBase64(
             client.pupBrowser,
@@ -711,6 +784,8 @@ async function handleIncomingMessage(msg) {
           addLog('تحذير PDF', `تعذر توليد PDF (${pdfErr.message}) — تم الإرسال نصياً`, displayPhone, 'warning');
           const fallbackText = printhubBot.buildStatementTextFallback(registeredClient, rows);
           await client.sendMessage(from, fallbackText, { sendSeen: false });
+        } finally {
+          await stopTyping();
         }
       },
       displayPhone,
@@ -719,20 +794,33 @@ async function handleIncomingMessage(msg) {
     );
   }
 
-  // 3) رسالة عامة (لم يسأل عن الشغل ولا كشف الحساب) -> ترحيب بسيط فقط دون ذكر قدرات البوت
+  // 3) التحية (مثل "سلام عليكم") أو الرسائل العامة -> يظهر "يكتب الآن..." ويرد كإنسان طبيعي
   if (!asksOrderStatus && !asksStatement) {
     const now = Date.now();
-    const lastWelcomed = welcomeCooldownMap.get(registeredClient.id) || 0;
-    if (now - lastWelcomed < WELCOME_COOLDOWN_MS) {
-      return;
+    if (isGreeting) {
+      const lastGreeted = greetingCooldownMap.get(registeredClient.id) || 0;
+      if (now - lastGreeted < GREETING_COOLDOWN_MS) {
+        return;
+      }
+      greetingCooldownMap.set(registeredClient.id, now);
+    } else {
+      const lastWelcomed = welcomeCooldownMap.get(registeredClient.id) || 0;
+      if (now - lastWelcomed < WELCOME_COOLDOWN_MS) {
+        return;
+      }
+      welcomeCooldownMap.set(registeredClient.id, now);
     }
 
-    welcomeCooldownMap.set(registeredClient.id, now);
-    const welcomeText = printhubBot.buildWelcomeReply(registeredClient);
+    const welcomeText = printhubBot.buildWelcomeReply(registeredClient, { isSalam });
     enqueueSend(
       async () => {
-        await client.sendMessage(from, welcomeText, { sendSeen: false });
-        addLog('ترحيب تلقائي', `تم الترحيب بالعميل المسجل: ${registeredClient.display_name}`, displayPhone, 'success');
+        const stopTyping = await simulateHumanTypingForReply(msg, targetChatId, randomInt(3600, 5200), randomInt(1100, 1900));
+        try {
+          await client.sendMessage(from, welcomeText, { sendSeen: false });
+        } finally {
+          await stopTyping();
+        }
+        addLog('ترحيب تلقائي', `تم الرد الطبيعي (مع يكتب الآن) على العميل: ${registeredClient.display_name}`, displayPhone, 'success');
       },
       displayPhone,
       'ترحيب تلقائي',

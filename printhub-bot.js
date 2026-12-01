@@ -133,8 +133,37 @@ function normalizeArabic(text) {
 function detectIntents(rawText) {
   const text = normalizeArabic(rawText);
   if (!text) {
-    return { asksOrderStatus: false, asksStatement: false };
+    return { asksOrderStatus: false, asksStatement: false, isSalam: false, isGreeting: false };
   }
+
+  const salamKeywords = [
+    'سلام عليكم',
+    'السلام عليكم',
+    'سلامو عليكو',
+    'سلام عليكو',
+    'السلامو عليكم',
+    'سلامو عليكم',
+  ];
+
+  const greetingKeywords = [
+    'صباح الخير',
+    'صباح النور',
+    'صباح الورد',
+    'مساء الخير',
+    'مساء النور',
+    'مساء الورد',
+    'مسا الخير',
+    'ازيك',
+    'عامل ايه',
+    'عاملين ايه',
+    'اخبارك',
+    'اهلا',
+    'مرحبا',
+    'هاي',
+    'الو',
+    'hello',
+    'hi',
+  ];
 
   const orderStatusKeywords = [
     'خلصت',
@@ -229,14 +258,23 @@ function detectIntents(rawText) {
 
   const asksOrderStatus = orderStatusKeywords.some((kw) => text.includes(kw));
   const asksStatement = statementKeywords.some((kw) => text.includes(kw));
+  const isSalam = salamKeywords.some((kw) => text.includes(normalizeArabic(kw)));
+  const isGreeting = isSalam || greetingKeywords.some((kw) => text.includes(normalizeArabic(kw)));
 
-  return { asksOrderStatus, asksStatement };
+  return { asksOrderStatus, asksStatement, isSalam, isGreeting };
 }
 
 /* =========================================================================
- * Welcome Message (ترحيب فقط بدون ذكر قدرات أو قوائم البوت)
+ * Welcome Message (ترحيب بشري طبيعي بدون ذكر قدرات أو قوائم البوت)
  * ========================================================================= */
-function buildWelcomeReply(client) {
+function buildWelcomeReply(client, { isSalam = false } = {}) {
+  if (isSalam) {
+    return [
+      `وعليكم السلام ورحمة الله وبركاته أ/ *${client.display_name}* 🌸`,
+      'أهلاً بك في *مطبعة نيو تراك*، سيرد عليك أحد ممثلي خدمة العملاء حالاً.',
+    ].join('\n');
+  }
+
   return [
     `أهلاً أ/ *${client.display_name}* في *مطبعة نيو تراك* 🖨️`,
     'تم استلام رسالتك، وسيرد عليك أحد ممثلي خدمة العملاء في أقرب وقت.',
@@ -265,9 +303,13 @@ function formatDateOnly(val) {
   return d.toISOString().slice(0, 10);
 }
 
-async function buildOrderStatusReply(client) {
+async function buildOrderStatusReply(client, { isSalam = false } = {}) {
   const db = getPool();
   if (!db) return null;
+
+  const greetingHeader = isSalam
+    ? `وعليكم السلام ورحمة الله وبركاته أ/ *${client.display_name}* 🌸`
+    : `🖨️ *مطبعة نيو تراك* — أهلاً أ/ *${client.display_name}*`;
 
   // جلب أوامر الشغل المفتوحة (غير المسلمة بعد)
   const [activeOrders] = await db.query(
@@ -296,14 +338,14 @@ async function buildOrderStatusReply(client) {
         .join('\n');
 
       return [
-        `أهلاً أ/ *${client.display_name}* 🖨️`,
+        greetingHeader,
         'لا توجد أوامر قيد الطباعة حالياً، وآخر أوامرك:',
         recentList,
       ].join('\n');
     }
 
     return [
-      `أهلاً أ/ *${client.display_name}* 🖨️`,
+      greetingHeader,
       'لا توجد أوامر شغل قيد التنفيذ حالياً، وسيرد عليك أحد ممثلي خدمة العملاء قريباً.',
     ].join('\n');
   }
@@ -326,7 +368,7 @@ async function buildOrderStatusReply(client) {
   }
 
   const lines = [
-    `🖨️ *مطبعة نيو تراك* — أهلاً أ/ *${client.display_name}*`,
+    greetingHeader,
     'حالة أوامر الشغل الحالية:',
   ];
 
@@ -614,10 +656,11 @@ async function generateStatementPdfBase64(pupBrowser, client, rows) {
   }
 }
 
-function buildStatementCaption(client) {
+function buildStatementCaption(client, { isSalam = false } = {}) {
   return [
-    '🖨️ *مطبعة نيو تراك*',
-    `أهلاً أ/ *${client.display_name}*`,
+    isSalam
+      ? `وعليكم السلام ورحمة الله وبركاته أ/ *${client.display_name}* 🌸`
+      : `🖨️ *مطبعة نيو تراك* — أهلاً أ/ *${client.display_name}*`,
     `مرفق كشف الحساب PDF 📄 | الرصيد: *${formatMoney(client.balance)} ج.م*`,
   ].join('\n');
 }
