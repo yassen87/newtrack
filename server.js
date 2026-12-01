@@ -382,7 +382,54 @@ async function sendPdfDocument(rawPhone, fileBase64, filename, caption = '') {
  * Incoming Client Auto-Reply Bot (PrintHub Registered Clients)
  * ========================================================================= */
 const welcomeCooldownMap = new Map();
+const lidToPhoneCache = new Map();
 const WELCOME_COOLDOWN_MS = 6 * 60 * 60 * 1000; // ترحيب واحد كل 6 ساعات للرسائل العامة
+
+async function resolveIncomingSenderPhone(msg) {
+  const from = String(msg.from || '');
+
+  // 1) إذا كان الرقم بصيغة @c.us العادية
+  if (from.endsWith('@c.us')) {
+    return from.split('@')[0];
+  }
+
+  // 2) إذا كان بصيغة @lid (معرّف واتساب الجديد) -> نستخدم getContactLidAndPhone مع الكاش
+  if (from.endsWith('@lid')) {
+    if (lidToPhoneCache.has(from)) {
+      return lidToPhoneCache.get(from);
+    }
+
+    if (typeof client.getContactLidAndPhone === 'function') {
+      try {
+        const mappings = await client.getContactLidAndPhone([from]);
+        const pn = mappings && mappings[0] && mappings[0].pn ? String(mappings[0].pn) : '';
+        if (pn) {
+          const cleanPn = pn.split('@')[0].replace(/\D+/g, '');
+          if (cleanPn.length >= 8) {
+            lidToPhoneCache.set(from, cleanPn);
+            return cleanPn;
+          }
+        }
+      } catch (err) {
+        console.warn('[LID Resolve Warning]', err.message);
+      }
+    }
+  }
+
+  // 3) محاولة بديلة عبر getContact
+  try {
+    const contact = await msg.getContact();
+    const num = String(contact?.number || contact?.id?.user || '').replace(/\D+/g, '');
+    if (num && !String(contact?.id?._serialized || '').endsWith('@lid')) {
+      if (from.endsWith('@lid')) lidToPhoneCache.set(from, num);
+      return num;
+    }
+  } catch (_) {}
+
+  // 4) فحص الحقول الداخلية إن وُجدت
+  const fallbackRaw = String(msg._data?.senderObj?.id?.user || from.split('@')[0] || '').replace(/\D+/g, '');
+  return fallbackRaw;
+}
 
 async function handleIncomingMessage(msg) {
   if (!AUTO_REPLY_ENABLED || !botState.ready || !client) return;
@@ -394,30 +441,24 @@ async function handleIncomingMessage(msg) {
   }
 
   const body = String(msg.body || '').trim();
-  if (!body) return;
+  if (!body && !msg.hasMedia) return;
 
-  if (!printhubBot.isDbConfigured()) return;
-
-  // استخراج رقم الهاتف الحقيقي للعميل (يدعم حسابات @c.us و @lid)
-  let senderPhone = '';
-  try {
-    const contact = await msg.getContact();
-    senderPhone = contact?.number || contact?.id?.user || '';
-  } catch (_) {
-    // Fallback
-  }
-  if (!senderPhone) {
-    senderPhone = from.split('@')[0];
+  if (!printhubBot.isDbConfigured()) {
+    addLog('رد تلقائي', 'قاعدة البيانات غير مضبوطة في .env', from, 'warning');
+    return;
   }
 
+  const senderPhone = await resolveIncomingSenderPhone(msg);
   const registeredClient = await printhubBot.findRegisteredClient(senderPhone);
+
   if (!registeredClient) {
-    // الرقم غير مسجل في قاعدة بيانات عملاء PrintHub -> لا يتم الرد التلقائي
+    addLog('رسالة واردة', `رقم غير مسجل في قاعدة بيانات العملاء (from: ${from} | resolved: ${senderPhone})`, senderPhone || from, 'info');
     return;
   }
 
   const { asksOrderStatus, asksStatement } = printhubBot.detectIntents(body);
   const displayPhone = normalizePhone(senderPhone) || senderPhone;
+  const targetChatId = from.endsWith('@lid') && displayPhone ? `${displayPhone}@c.us` : from;
 
   // 1) إذا سأل العميل عن حالة الشغل / أوامر الشغل
   if (asksOrderStatus) {
