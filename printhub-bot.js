@@ -1,6 +1,11 @@
 'use strict';
 
+const dns = require('dns');
 const mysql = require('mysql2/promise');
+
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
 
 const PRINT_TYPES = {
   1: 'ان دور',
@@ -41,6 +46,7 @@ function getPool() {
       database: process.env.DB_DATABASE,
       user: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD || '',
+      family: 4,
       waitForConnections: true,
       connectionLimit: 5,
       queueLimit: 0,
