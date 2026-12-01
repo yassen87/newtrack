@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const express = require('express');
 const QRCode = require('qrcode');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
+const printhubBot = require('./printhub-bot');
 
 const PORT = parseInt(process.env.PORT || '3045', 10);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -15,6 +16,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'NewTrack@2026!Admin';
 const API_KEY = process.env.API_KEY || 'nt_live_9f8d7e6c5b4a3210_printhub_secret';
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const PUBLIC_WHATSAPP = (process.env.WHATSAPP_NUMBER || '').replace(/\D+/g, '');
+const AUTO_REPLY_ENABLED = process.env.AUTO_REPLY_ENABLED !== 'false';
 
 process.env.TZ = process.env.TZ || 'Africa/Cairo';
 
@@ -103,8 +105,9 @@ function createWhatsAppClient() {
       '--disable-dev-shm-usage',
       '--disable-accelerated-2d-canvas',
       '--no-first-run',
-      '--no-zygote',
       '--disable-gpu',
+      '--disable-features=IsolateOrigins,site-per-process',
+      '--disable-site-isolation-trials',
     ],
   };
 
@@ -183,6 +186,12 @@ function createWhatsAppClient() {
         });
       }, 6000);
     }
+  });
+
+  instance.on('message', (msg) => {
+    handleIncomingMessage(msg).catch((err) => {
+      addLog('رد تلقائي', `خطأ أثناء معالجة رسالة واردة: ${err.message}`, msg?.from || '-', 'error');
+    });
   });
 
   return instance;
@@ -280,6 +289,39 @@ function enqueueSend(taskFn) {
   return next;
 }
 
+function isRecoverableFrameError(err) {
+  const msg = String(err?.message || err || '');
+  return /detached Frame|Execution context was destroyed|Session closed|Target closed|Protocol error|Navigating frame was detached/i.test(msg);
+}
+
+async function waitUntilClientReady(timeoutMs = 35000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (botState.ready && client) return true;
+    await new Promise((r) => setTimeout(r, 800));
+  }
+  return false;
+}
+
+async function withAutoRecovery(operationFn) {
+  try {
+    return await operationFn();
+  } catch (err) {
+    if (!isRecoverableFrameError(err)) {
+      throw err;
+    }
+
+    addLog('system', 'تم اكتشاف انفصال إطار المتصفح (detached Frame) — جاري إعادة تنشيط الجلسة تلقائياً...', '-', 'warning');
+    await restartClient(false);
+    const recovered = await waitUntilClientReady(35000);
+    if (!recovered) {
+      throw new Error('تعذر استعادة اتصال واتساب تلقائياً — يرجى مراجعة لوحة الإدارة');
+    }
+
+    return await operationFn();
+  }
+}
+
 async function resolveWhatsAppChatId(rawPhone) {
   const digits = normalizePhone(rawPhone);
   if (!digits || digits.length < 8) {
@@ -299,38 +341,163 @@ async function resolveWhatsAppChatId(rawPhone) {
 }
 
 async function sendTextMessage(rawPhone, message) {
-  return enqueueSend(async () => {
-    const { chatId, digits } = await resolveWhatsAppChatId(rawPhone);
-    const sent = await client.sendMessage(chatId, String(message), { sendSeen: false });
-    addLog('رسالة نصية', 'تم إرسال الرسالة بنجاح', digits, 'success');
-    return { messageId: sent?.id?._serialized || null, phone: digits };
-  });
+  return enqueueSend(() =>
+    withAutoRecovery(async () => {
+      const { chatId, digits } = await resolveWhatsAppChatId(rawPhone);
+      const sent = await client.sendMessage(chatId, String(message), { sendSeen: false });
+      addLog('رسالة نصية', 'تم إرسال الرسالة بنجاح', digits, 'success');
+      return { messageId: sent?.id?._serialized || null, phone: digits };
+    })
+  );
 }
 
 async function sendPdfDocument(rawPhone, fileBase64, filename, caption = '') {
-  return enqueueSend(async () => {
-    const { chatId, digits } = await resolveWhatsAppChatId(rawPhone);
+  return enqueueSend(() =>
+    withAutoRecovery(async () => {
+      const { chatId, digits } = await resolveWhatsAppChatId(rawPhone);
 
-    const cleanBase64 = String(fileBase64 || '').replace(/^data:application\/pdf;base64,/i, '').trim();
-    if (!cleanBase64) {
-      throw new Error('محتوى ملف الـ PDF فارغ');
-    }
+      const cleanBase64 = String(fileBase64 || '').replace(/^data:application\/pdf;base64,/i, '').trim();
+      if (!cleanBase64) {
+        throw new Error('محتوى ملف الـ PDF فارغ');
+      }
 
-    const safeFilename = (filename || 'statement.pdf').endsWith('.pdf')
-      ? filename
-      : `${filename}.pdf`;
+      const safeFilename = (filename || 'statement.pdf').endsWith('.pdf')
+        ? filename
+        : `${filename}.pdf`;
 
-    const media = new MessageMedia('application/pdf', cleanBase64, safeFilename);
-    const options = { sendSeen: false };
-    if (caption && String(caption).trim() !== '') {
-      options.caption = String(caption).trim();
-    }
+      const media = new MessageMedia('application/pdf', cleanBase64, safeFilename);
+      const options = { sendSeen: false };
+      if (caption && String(caption).trim() !== '') {
+        options.caption = String(caption).trim();
+      }
 
-    const sent = await client.sendMessage(chatId, media, options);
-    addLog('ملف PDF', `تم إرسال الملف (${safeFilename}) بنجاح`, digits, 'success');
-    return { messageId: sent?.id?._serialized || null, phone: digits };
-  });
+      const sent = await client.sendMessage(chatId, media, options);
+      addLog('ملف PDF', `تم إرسال الملف (${safeFilename}) بنجاح`, digits, 'success');
+      return { messageId: sent?.id?._serialized || null, phone: digits };
+    })
+  );
 }
+
+/* =========================================================================
+ * Incoming Client Auto-Reply Bot (PrintHub Registered Clients)
+ * ========================================================================= */
+const welcomeCooldownMap = new Map();
+const WELCOME_COOLDOWN_MS = 6 * 60 * 60 * 1000; // ترحيب واحد كل 6 ساعات للرسائل العامة
+
+async function handleIncomingMessage(msg) {
+  if (!AUTO_REPLY_ENABLED || !botState.ready || !client) return;
+  if (!msg || msg.fromMe) return;
+
+  const from = String(msg.from || '');
+  if (!from || from.endsWith('@g.us') || from === 'status@broadcast' || from.endsWith('@newsletter')) {
+    return;
+  }
+
+  const body = String(msg.body || '').trim();
+  if (!body) return;
+
+  if (!printhubBot.isDbConfigured()) return;
+
+  // استخراج رقم الهاتف الحقيقي للعميل (يدعم حسابات @c.us و @lid)
+  let senderPhone = '';
+  try {
+    const contact = await msg.getContact();
+    senderPhone = contact?.number || contact?.id?.user || '';
+  } catch (_) {
+    // Fallback
+  }
+  if (!senderPhone) {
+    senderPhone = from.split('@')[0];
+  }
+
+  const registeredClient = await printhubBot.findRegisteredClient(senderPhone);
+  if (!registeredClient) {
+    // الرقم غير مسجل في قاعدة بيانات عملاء PrintHub -> لا يتم الرد التلقائي
+    return;
+  }
+
+  const { asksOrderStatus, asksStatement } = printhubBot.detectIntents(body);
+  const displayPhone = normalizePhone(senderPhone) || senderPhone;
+
+  // 1) إذا سأل العميل عن حالة الشغل / أوامر الشغل
+  if (asksOrderStatus) {
+    const statusReply = await printhubBot.buildOrderStatusReply(registeredClient);
+    if (statusReply) {
+      await enqueueSend(() =>
+        withAutoRecovery(async () => {
+          await client.sendMessage(from, statusReply, { sendSeen: false });
+        })
+      );
+      addLog('رد تلقائي (حالة الشغل)', `تم إرسال حالة أوامر الشغل للعميل: ${registeredClient.display_name}`, displayPhone, 'success');
+    }
+  }
+
+  // 2) إذا سأل العميل عن كشف حسابه أو رصيده
+  if (asksStatement) {
+    const rows = await printhubBot.fetchStatementRows(registeredClient);
+    const caption = printhubBot.buildStatementCaption(registeredClient);
+    const safeClientName = String(registeredClient.display_name || registeredClient.id)
+      .replace(/[^\u0600-\u06FFa-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const filename = `كشف-حساب-${safeClientName || registeredClient.id}-${todayStr}.pdf`;
+
+    await enqueueSend(() =>
+      withAutoRecovery(async () => {
+        try {
+          const pdfBase64 = await printhubBot.generateStatementPdfBase64(
+            client.pupBrowser,
+            registeredClient,
+            rows
+          );
+          const media = new MessageMedia('application/pdf', pdfBase64, filename);
+          await client.sendMessage(from, media, { caption, sendSeen: false });
+          addLog('رد تلقائي (كشف حساب PDF)', `تم إرسال كشف حساب PDF للعميل: ${registeredClient.display_name}`, displayPhone, 'success');
+        } catch (pdfErr) {
+          addLog('تحذير PDF', `تعذر توليد PDF (${pdfErr.message}) — تم الإرسال نصياً`, displayPhone, 'warning');
+          const fallbackText = printhubBot.buildStatementTextFallback(registeredClient, rows);
+          await client.sendMessage(from, fallbackText, { sendSeen: false });
+        }
+      })
+    );
+  }
+
+  // 3) رسالة عامة (لم يسأل عن الشغل ولا كشف الحساب) -> ترحيب بسيط فقط دون ذكر قدرات البوت
+  if (!asksOrderStatus && !asksStatement) {
+    const now = Date.now();
+    const lastWelcomed = welcomeCooldownMap.get(registeredClient.id) || 0;
+    if (now - lastWelcomed < WELCOME_COOLDOWN_MS) {
+      return;
+    }
+
+    welcomeCooldownMap.set(registeredClient.id, now);
+    const welcomeText = printhubBot.buildWelcomeReply(registeredClient);
+    await enqueueSend(() =>
+      withAutoRecovery(async () => {
+        await client.sendMessage(from, welcomeText, { sendSeen: false });
+      })
+    );
+    addLog('ترحيب تلقائي', `تم الترحيب بالعميل المسجل: ${registeredClient.display_name}`, displayPhone, 'success');
+  }
+}
+
+// فحص دوري لصحة إطار المتصفح كل 5 دقائق لمعالجة أي انفصال مبكراً في الخلفية
+setInterval(async () => {
+  if (!botState.ready || !client || isRestarting) return;
+  try {
+    if (!client.pupBrowser || !client.pupBrowser.isConnected() || !client.pupPage) {
+      throw new Error('detached Frame watchdog');
+    }
+    await client.pupPage.evaluate(() => 1);
+  } catch (err) {
+    if (isRecoverableFrameError(err)) {
+      addLog('system', 'الفحص الدوري اكتشف انفصال إطار المتصفح — جاري إعادة التنشيط تلقائياً...', '-', 'warning');
+      restartClient(false).catch((e) => {
+        addLog('error', `فشل إعادة التنشيط التلقائي: ${e.message}`, '-', 'error');
+      });
+    }
+  }
+}, 5 * 60 * 1000);
 
 /* =========================================================================
  * Auth Helpers (API Key & Stateless Signed Admin Cookie)
@@ -528,17 +695,31 @@ app.post('/api/send-pdf', requireApiKey, async (req, res) => {
 /* =========================================================================
  * Password-Protected Admin Panel (/admin)
  * ========================================================================= */
-app.get('/admin', (req, res) => {
+let cachedDbStatus = { checkedAt: 0, status: { configured: false, connected: false, error: null } };
+async function getCachedDbStatus() {
+  if (Date.now() - cachedDbStatus.checkedAt > 30000) {
+    cachedDbStatus = {
+      checkedAt: Date.now(),
+      status: await printhubBot.checkDbStatus(),
+    };
+  }
+  return cachedDbStatus.status;
+}
+
+app.get('/admin', async (req, res) => {
   const authed = isAdminAuthenticated(req);
 
   if (req.query.ajax === 'status') {
     if (!authed) {
       return res.status(401).json({ success: false, authenticated: false });
     }
+    const dbStatus = await getCachedDbStatus();
     return res.json({
       success: true,
       authenticated: true,
       ...botState,
+      autoReplyEnabled: AUTO_REPLY_ENABLED,
+      dbStatus,
       logs: activityLogs,
     });
   }
@@ -842,7 +1023,10 @@ function renderAdminDashboardPage() {
       <div class="card-box">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
           <h2 style="font-size:1.2rem;">حالة اتصال الواتساب</h2>
-          <span id="status-badge" class="badge badge-init">جاري الفحص...</span>
+          <div style="display:flex; flex-wrap:wrap; gap:0.4rem;">
+            <span id="db-badge" class="badge badge-init">قاعدة البيانات: جاري الفحص...</span>
+            <span id="status-badge" class="badge badge-init">جاري الفحص...</span>
+          </div>
         </div>
 
         <div id="qr-container" class="qr-wrap">
@@ -927,7 +1111,24 @@ function renderAdminDashboardPage() {
 
     function renderState(data) {
       var badge = document.getElementById('status-badge');
+      var dbBadge = document.getElementById('db-badge');
       var container = document.getElementById('qr-container');
+
+      if (dbBadge && data.dbStatus) {
+        if (!data.dbStatus.configured) {
+          dbBadge.className = 'badge badge-qr';
+          dbBadge.textContent = 'قاعدة البيانات: غير مضبوطة في .env ⚠️';
+          dbBadge.title = data.dbStatus.error || '';
+        } else if (data.dbStatus.connected) {
+          dbBadge.className = 'badge badge-ready';
+          dbBadge.textContent = 'قاعدة بيانات PrintHub: متصلة ✅';
+          dbBadge.title = 'الرد التلقائي للعملاء المسجلين مفعل';
+        } else {
+          dbBadge.className = 'badge badge-err';
+          dbBadge.textContent = 'قاعدة البيانات: خطأ اتصال ❌';
+          dbBadge.title = data.dbStatus.error || '';
+        }
+      }
 
       if (data.ready) {
         badge.className = 'badge badge-ready';
