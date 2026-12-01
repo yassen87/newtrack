@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const dns = require('dns');
 const mysql = require('mysql2/promise');
 
@@ -402,11 +404,44 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function getLogoDataUri() {
+  try {
+    const logoPath = path.join(__dirname, 'assets', 'logopdf.jpg');
+    if (fs.existsSync(logoPath)) {
+      const b64 = fs.readFileSync(logoPath).toString('base64');
+      return `data:image/jpeg;base64,${b64}`;
+    }
+  } catch (_) {}
+  return '';
+}
+
+function formatDateTimeFull(val) {
+  if (!val) return '-';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 function renderStatementHtml(client, rows) {
-  const todayStr = formatDateOnly(new Date());
-  const fromDate = formatDateOnly(client.created_at);
-  const balanceNum = Number(client.balance || 0);
-  const balanceColor = balanceNum < 0 ? '#b91c1c' : '#15803d';
+  const now = new Date();
+  const todayStr = formatDateOnly(now);
+  const nowTitle = `${todayStr} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  const logoUri = getLogoDataUri();
+
+  const customData = [
+    ['اسم العميل', client.display_name || '-'],
+    ['رقم تيلفون العميل', client.phone || client.whatsapp || '-'],
+    ['رصيد العميل الحالي', client.balance != null ? String(client.balance) : '0.00'],
+    ['التقرير من يوم', formatDateTimeFull(client.created_at)],
+    ['التقرير الي يوم', formatDateTimeFull(now)],
+  ];
+
+  const clientInfoRowsHtml = customData
+    .map(([key, value]) => `<tr><th>${escapeHtml(key)}</th><td>${escapeHtml(value)}</td></tr>`)
+    .join('');
+
+  const cellVal = (v) => (v !== null && v !== undefined && v !== '' ? escapeHtml(v) : '-');
 
   const tableRowsHtml =
     rows.length > 0
@@ -415,142 +450,159 @@ function renderStatementHtml(client, rows) {
             const pt = r.print_type ? PRINT_TYPES[Number(r.print_type)] || '-' : '-';
             return `<tr>
               <td>${escapeHtml(formatDateOnly(r.created_at))}</td>
-              <td>${r.order_id ? '#' + escapeHtml(r.order_id) : '-'}</td>
-              <td>${escapeHtml(r.title || '-')}</td>
+              <td>${cellVal(r.order_id)}</td>
+              <td>${cellVal(r.title)}</td>
               <td>${escapeHtml(pt)}</td>
-              <td>${escapeHtml(r.material_title || '-')}</td>
-              <td>${r.height != null ? escapeHtml(formatNum(r.height)) : '-'}</td>
-              <td>${r.width != null ? escapeHtml(formatNum(r.width)) : '-'}</td>
-              <td>${r.quantity != null ? escapeHtml(formatNum(r.quantity)) : '-'}</td>
-              <td>${r.price != null ? escapeHtml(formatMoney(r.price)) : '-'}</td>
-              <td>${r.total != null ? '<strong>' + escapeHtml(formatMoney(r.total)) + '</strong>' : '-'}</td>
-              <td style="color:#15803d;font-weight:bold;">${r.amount != null ? escapeHtml(formatMoney(r.amount)) : '-'}</td>
+              <td>${cellVal(r.material_title)}</td>
+              <td>${cellVal(r.height)}</td>
+              <td>${cellVal(r.width)}</td>
+              <td>${cellVal(r.size)}</td>
+              <td>${cellVal(r.quantity)}</td>
+              <td>${cellVal(r.total_quantity)}</td>
+              <td>${cellVal(r.price)}</td>
+              <td>${cellVal(r.total)}</td>
+              <td>${cellVal(r.amount)}</td>
             </tr>`;
           })
           .join('')
-      : `<tr><td colspan="11" style="text-align:center;padding:18px;color:#64748b;">لا توجد حركات مسجلة على الحساب حتى الآن</td></tr>`;
+      : `<tr><td colspan="13" style="text-align:center;">لا توجد بيانات</td></tr>`;
 
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
+
 <head>
-  <meta charset="UTF-8">
-  <title>كشف حساب عميل — ${escapeHtml(client.display_name)}</title>
-  <style>
-    body {
-      font-family: 'DejaVu Sans', 'Segoe UI', Tahoma, Arial, sans-serif;
-      direction: rtl;
-      text-align: right;
-      font-size: 11px;
-      color: #1e293b;
-      margin: 0;
-      padding: 18px;
-    }
-    .header {
-      background: #1e3a5f;
-      color: #fff;
-      padding: 14px 18px;
-      border-radius: 6px;
-      margin-bottom: 14px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-    .header h1 { margin: 0 0 4px 0; font-size: 18px; }
-    .header small { color: #cbd5e1; font-size: 11px; }
-    .info-table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-bottom: 14px;
-    }
-    .info-table th, .info-table td {
-      border: 1px solid #cbd5e1;
-      padding: 7px 10px;
-    }
-    .info-table th {
-      background: #f1f5f9;
-      width: 22%;
-      color: #334155;
-    }
-    .data-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 10px;
-    }
-    .data-table th {
-      background: #1e3a5f;
-      color: #fff;
-      padding: 7px 5px;
-      border: 1px solid #1e3a5f;
-      text-align: center;
-    }
-    .data-table td {
-      padding: 6px 5px;
-      border: 1px solid #cbd5e1;
-      text-align: center;
-    }
-    .data-table tbody tr:nth-child(even) { background: #f8fafc; }
-    footer {
-      margin-top: 20px;
-      padding-top: 8px;
-      border-top: 1px solid #cbd5e1;
-      text-align: center;
-      font-size: 10px;
-      color: #64748b;
-    }
-  </style>
+    <meta charset="UTF-8">
+    <title>تقرير - ${escapeHtml(nowTitle)}</title>
+    <style>
+        body {
+            font-family: 'DejaVu Sans', sans-serif;
+            direction: rtl;
+            text-align: right;
+            font-size: 13px;
+            color: #222;
+            margin: 0;
+            padding: 0;
+        }
+
+        @page {
+            margin: 1.5cm;
+        }
+
+        header {
+            text-align: center;
+            margin-bottom: 20px;
+            border-bottom: 1px solid #999;
+            padding-bottom: 10px;
+        }
+
+        header h1 {
+            margin: 0;
+            font-size: 20px;
+        }
+
+        header small {
+            color: #666;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 20px;
+        }
+
+        th, td {
+            border: 1px solid #ccc;
+            padding: 8px 10px;
+            vertical-align: middle;
+        }
+
+        th {
+            background-color: #f0f0f0;
+            text-align: center;
+        }
+
+        table.statement-table {
+            table-layout: auto;
+            font-size: 10px;
+        }
+
+        table.statement-table th,
+        table.statement-table td {
+            padding: 6px 4px;
+            text-align: center;
+            word-wrap: break-word;
+        }
+
+        tbody tr:nth-child(even) {
+            background-color: #f9f9f9;
+        }
+
+        .extra-data {
+            margin-top: 30px;
+            font-size: 13px;
+        }
+
+        .extra-data ul {
+            list-style: square;
+            padding-left: 20px;
+        }
+
+        footer {
+            margin-top: 50px;
+            border-top: 1px solid #999;
+            padding-top: 10px;
+            font-size: 12px;
+            text-align: center;
+            color: #888;
+        }
+    </style>
 </head>
+
 <body>
-  <div class="header">
-    <div>
-      <h1>كشف حساب عميل — مطبعة نيو تراك (New Track)</h1>
-      <small>تقرير تفصيلي بالطلبات والدفعات والرصيد الحالي</small>
-    </div>
-    <div style="text-align:left;">
-      <strong>تاريخ الإصدار:</strong> ${escapeHtml(todayStr)}
-    </div>
-  </div>
+    ${logoUri ? `<img src="${logoUri}" alt="Logo" style="width: 100px; height: auto; order: 1;">` : ''}
 
-  <table class="info-table">
-    <tbody>
-      <tr>
-        <th>اسم العميل</th>
-        <td><strong>${escapeHtml(client.display_name)}</strong></td>
-        <th>رقم الهاتف</th>
-        <td dir="ltr" style="text-align:right;">${escapeHtml(client.phone || client.whatsapp || '-')}</td>
-      </tr>
-      <tr>
-        <th>رصيد العميل الحالي</th>
-        <td style="font-size:13px;font-weight:bold;color:${balanceColor};">${escapeHtml(formatMoney(balanceNum))} ج.م</td>
-        <th>فترة التقرير</th>
-        <td>من ${escapeHtml(fromDate)} إلى ${escapeHtml(todayStr)}</td>
-      </tr>
-    </tbody>
-  </table>
+    <header>
+        <h1>تقرير البيانات</h1>
+    </header>
 
-  <table class="data-table">
-    <thead>
-      <tr>
-        <th>التاريخ</th>
-        <th>رقم الأمر</th>
-        <th>البيان</th>
-        <th>نوع الطباعة</th>
-        <th>الخامة</th>
-        <th>الارتفاع</th>
-        <th>العرض</th>
-        <th>الكمية</th>
-        <th>سعر المتر</th>
-        <th>القيمة الإجمالية</th>
-        <th>مبلغ الدفعة</th>
-      </tr>
-    </thead>
-    <tbody>
-      ${tableRowsHtml}
-    </tbody>
-  </table>
+    <main>
+        <div class="client-info">
+            <h3>بيانات العميل</h3>
+            <table>
+                <tbody>
+                    ${clientInfoRowsHtml}
+                </tbody>
+            </table>
+        </div>
 
-  <footer>
-    مطبعة نيو تراك (New Track) — تم إصدار هذا الكشف آلياً بتاريخ ${escapeHtml(todayStr)}
-  </footer>
+        <table class="statement-table">
+            <thead>
+                <tr>
+                    <th>تم الإنشاء في</th>
+                    <th>رقم امر الشغل</th>
+                    <th>البيان</th>
+                    <th>نوع الطباعة</th>
+                    <th>الخامة</th>
+                    <th>الارتفاع</th>
+                    <th>العرض</th>
+                    <th>اجمالي ط*ع</th>
+                    <th>الكمية</th>
+                    <th>اجمالي ك</th>
+                    <th>سعر المتر</th>
+                    <th>القيمة الاجمالية</th>
+                    <th>مبلغ الدفعة</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${tableRowsHtml}
+            </tbody>
+        </table>
+    </main>
+
+    <footer>
+        هذا التقرير تم إنشاؤه بواسطة النظام - ${escapeHtml(todayStr)}
+    </footer>
+
 </body>
 </html>`;
 }
@@ -567,7 +619,7 @@ async function generateStatementPdfBase64(pupBrowser, client, rows) {
     const pdfBuffer = await page.pdf({
       format: 'A4',
       printBackground: true,
-      margin: { top: '12mm', right: '10mm', bottom: '12mm', left: '10mm' },
+      preferCSSPageSize: true,
     });
     return Buffer.from(pdfBuffer).toString('base64');
   } finally {
