@@ -609,9 +609,14 @@ function renderStatementHtml(client, rows) {
     ['الفترة', `${formatDateOnly(client.created_at)} إلى ${todayStr}`],
   ];
 
-  const clientInfoRowsHtml = customData
-    .map(([key, value]) => `<tr><th>${escapeHtml(key)}</th><td>${escapeHtml(value)}</td></tr>`)
-    .join('');
+  const clientInfoRowsHtml = `<tr>
+      <th>${escapeHtml(customData[0][0])}</th><td>${escapeHtml(customData[0][1])}</td>
+      <th>${escapeHtml(customData[1][0])}</th><td>${escapeHtml(customData[1][1])}</td>
+    </tr>
+    <tr>
+      <th>${escapeHtml(customData[2][0])}</th><td>${escapeHtml(customData[2][1])}</td>
+      <th>${escapeHtml(customData[3][0])}</th><td>${escapeHtml(customData[3][1])}</td>
+    </tr>`;
 
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -668,25 +673,25 @@ function renderStatementHtml(client, rows) {
       border-bottom: 1.5px solid #cc1e25;
       padding-bottom: 3px;
     }
-    table.info-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 10.5px; }
+    table.info-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 10px; }
     table.info-table th {
-      background: #f4f4f5; border: 1px solid #d4d4d8; padding: 5px 8px; width: 24%; text-align: right;
+      background: #f8fafc; color: #475569; border: 1px solid #e2e8f0; padding: 5px 8px; width: 16%; text-align: right; font-weight: bold;
     }
-    table.info-table td { border: 1px solid #d4d4d8; padding: 5px 8px; text-align: right; }
-    .order-block { margin: 10px 0; border: 1.5px solid #cbd5e1; page-break-inside: avoid; }
-    table.order-head-table { width: 100%; border-collapse: collapse; background: #f1f5f9; }
-    table.order-head-table td { padding: 6px 8px; border-bottom: 1.5px solid #cc1e25; font-size: 10.5px; font-weight: bold; }
-    table.data-table { width: 100%; border-collapse: collapse; font-size: 9.5px; }
+    table.info-table td { border: 1px solid #e2e8f0; padding: 5px 8px; width: 34%; text-align: right; font-weight: bold; color: #0f172a; }
+    .order-block { margin: 10px 0; border: 1px solid #cbd5e1; page-break-inside: avoid; }
+    table.order-head-table { width: 100%; border-collapse: collapse; background: #f8fafc; }
+    table.order-head-table td { padding: 6px 8px; border-bottom: 1.5px solid #cc1e25; font-size: 10px; font-weight: bold; }
+    table.data-table { width: 100%; border-collapse: collapse; font-size: 9px; }
     table.data-table thead th {
       background: #cc1e25; color: #fff; border: 1px solid #b51920; padding: 5px 3px; text-align: center;
     }
-    table.data-table tbody td { border: 1px solid #d4d4d8; padding: 5px 3px; text-align: center; }
+    table.data-table tbody td { border: 1px solid #e2e8f0; padding: 4.5px 3px; text-align: center; }
     table.data-table tbody tr:nth-child(even) { background: #fafafa; }
     table.finance-strip {
-      width: 100%; border-collapse: collapse; margin: 7px 0; border: 1.5px solid #15803d; background: #f0fdf4;
+      width: 100%; border-collapse: collapse; margin: 7px 0; border: 1px solid #86efac; border-right: 4px solid #16a34a; background: #f6fef9;
     }
-    table.finance-strip.expense { border-color: #cc1e25; background: #fef2f2; }
-    table.finance-strip td { padding: 6px 8px; font-size: 10.5px; }
+    table.finance-strip.expense { border-color: #fca5a5; border-right-color: #cc1e25; background: #fff8f8; }
+    table.finance-strip td { padding: 6px 8px; font-size: 10px; }
     .text-right { text-align: right !important; }
     .total-strip { width: 100%; border-collapse: collapse; margin-top: 14px; }
     .total-strip td { padding: 8px 12px; border: 1.5px solid #d4d4d8; font-weight: bold; font-size: 12.5px; }
