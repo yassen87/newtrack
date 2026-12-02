@@ -400,27 +400,26 @@ async function fetchStatementRows(client) {
   const db = getPool();
   if (!db) return [];
 
-  const [orderItemRows] = await db.query(
-    `SELECT oi.created_at, oi.order_id, oi.title, oi.print_type, m.title AS material_title,
-            oi.height, oi.width, oi.size, oi.quantity, oi.total_quantity, oi.price, oi.total,
+  const [orderRows] = await db.query(
+    `SELECT o.created_at, o.id AS order_id,
+            (SELECT GROUP_CONCAT(oi.title SEPARATOR ' ، ') FROM order_items oi WHERE oi.order_id = o.id) AS title,
+            (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) AS items_count,
+            o.final_price AS total,
             NULL AS amount
-     FROM order_items oi
-     INNER JOIN orders o ON o.id = oi.order_id
-     LEFT JOIN materials m ON m.id = oi.material_id
+     FROM orders o
      WHERE o.user_id = ?`,
     [client.id]
   );
 
   const [financeRows] = await db.query(
-    `SELECT created_at, NULL AS order_id, title, NULL AS print_type, NULL AS material_title,
-            NULL AS height, NULL AS width, NULL AS size, NULL AS quantity, NULL AS total_quantity,
-            NULL AS price, NULL AS total, amount
+    `SELECT created_at, NULL AS order_id, title, NULL AS items_count,
+            NULL AS total, amount
      FROM finance_records
      WHERE user_id = ?`,
     [client.id]
   );
 
-  const combined = [...(orderItemRows || []), ...(financeRows || [])];
+  const combined = [...(orderRows || []), ...(financeRows || [])];
   combined.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
   return combined;
 }
@@ -455,183 +454,212 @@ function formatDateTimeFull(val) {
 function renderStatementHtml(client, rows) {
   const now = new Date();
   const todayStr = formatDateOnly(now);
-  const nowTitle = `${todayStr} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const logoUri = getLogoDataUri();
+
+  let ordersTotal = 0;
+  let paymentsTotal = 0;
+
+  const tableRowsHtml =
+    rows.length > 0
+      ? rows
+          .map((r) => {
+            if (r.order_id) {
+              const ordTotal = Number(r.total || 0);
+              ordersTotal += ordTotal;
+              const itemsTitle = r.title ? ` — ${r.title}` : '';
+              return `<tr>
+                <td>${escapeHtml(formatDateOnly(r.created_at))}</td>
+                <td>#${escapeHtml(r.order_id)}</td>
+                <td class="text-right">أمر شغل #${escapeHtml(r.order_id)}${escapeHtml(itemsTitle)}</td>
+                <td>${escapeHtml(r.items_count || 0)}</td>
+                <td>${escapeHtml(formatMoney(ordTotal))} ج.م</td>
+                <td>-</td>
+              </tr>`;
+            }
+
+            const payVal = Number(r.amount || 0);
+            paymentsTotal += payVal;
+            return `<tr>
+              <td>${escapeHtml(formatDateOnly(r.created_at))}</td>
+              <td>دفعة / خصم</td>
+              <td class="text-right">${escapeHtml(r.title || 'دفعة مالية')}</td>
+              <td>-</td>
+              <td>-</td>
+              <td style="color:#15803d;font-weight:bold;">${escapeHtml(formatMoney(payVal))} ج.م</td>
+            </tr>`;
+          })
+          .join('')
+      : `<tr><td colspan="6" style="text-align:center;padding:14px;color:#777;">لا توجد حركات مسجلة</td></tr>`;
+
+  const balanceNum = Number(client.balance || 0);
+  const debtNum = balanceNum < 0 ? Math.abs(balanceNum) : 0;
 
   const customData = [
     ['اسم العميل', client.display_name || '-'],
     ['رقم تيلفون العميل', client.phone || client.whatsapp || '-'],
-    ['رصيد العميل الحالي', client.balance != null ? String(client.balance) : '0.00'],
-    ['التقرير من يوم', formatDateTimeFull(client.created_at)],
-    ['التقرير الي يوم', formatDateTimeFull(now)],
+    ['رصيد العميل الحالي', `${formatMoney(balanceNum)} ج.م`],
+    ['الفترة', `${formatDateOnly(client.created_at)} إلى ${todayStr}`],
   ];
 
   const clientInfoRowsHtml = customData
     .map(([key, value]) => `<tr><th>${escapeHtml(key)}</th><td>${escapeHtml(value)}</td></tr>`)
     .join('');
 
-  const cellVal = (v) => (v !== null && v !== undefined && v !== '' ? escapeHtml(v) : '-');
-
-  const tableRowsHtml =
-    rows.length > 0
-      ? rows
-          .map((r) => {
-            const pt = r.print_type ? PRINT_TYPES[Number(r.print_type)] || '-' : '-';
-            return `<tr>
-              <td>${escapeHtml(formatDateOnly(r.created_at))}</td>
-              <td>${cellVal(r.order_id)}</td>
-              <td>${cellVal(r.title)}</td>
-              <td>${escapeHtml(pt)}</td>
-              <td>${cellVal(r.material_title)}</td>
-              <td>${cellVal(r.height)}</td>
-              <td>${cellVal(r.width)}</td>
-              <td>${cellVal(r.size)}</td>
-              <td>${cellVal(r.quantity)}</td>
-              <td>${cellVal(r.total_quantity)}</td>
-              <td>${cellVal(r.price)}</td>
-              <td>${cellVal(r.total)}</td>
-              <td>${cellVal(r.amount)}</td>
-            </tr>`;
-          })
-          .join('')
-      : `<tr><td colspan="13" style="text-align:center;">لا توجد بيانات</td></tr>`;
-
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
-
 <head>
-    <meta charset="UTF-8">
-    <title>تقرير - ${escapeHtml(nowTitle)}</title>
-    <style>
-        body {
-            font-family: 'DejaVu Sans', sans-serif;
-            direction: rtl;
-            text-align: right;
-            font-size: 13px;
-            color: #222;
-            margin: 0;
-            padding: 0;
-        }
-
-        @page {
-            margin: 1.5cm;
-        }
-
-        header {
-            text-align: center;
-            margin-bottom: 20px;
-            border-bottom: 1px solid #999;
-            padding-bottom: 10px;
-        }
-
-        header h1 {
-            margin: 0;
-            font-size: 20px;
-        }
-
-        header small {
-            color: #666;
-        }
-
-        table {
-            width: 100%;
-            border-collapse: collapse;
-            margin-top: 20px;
-        }
-
-        th, td {
-            border: 1px solid #ccc;
-            padding: 8px 10px;
-            vertical-align: middle;
-        }
-
-        th {
-            background-color: #f0f0f0;
-            text-align: center;
-        }
-
-        table.statement-table {
-            table-layout: auto;
-            font-size: 10px;
-        }
-
-        table.statement-table th,
-        table.statement-table td {
-            padding: 6px 4px;
-            text-align: center;
-            word-wrap: break-word;
-        }
-
-        tbody tr:nth-child(even) {
-            background-color: #f9f9f9;
-        }
-
-        .extra-data {
-            margin-top: 30px;
-            font-size: 13px;
-        }
-
-        .extra-data ul {
-            list-style: square;
-            padding-left: 20px;
-        }
-
-        footer {
-            margin-top: 50px;
-            border-top: 1px solid #999;
-            padding-top: 10px;
-            font-size: 12px;
-            text-align: center;
-            color: #888;
-        }
-    </style>
+  <meta charset="UTF-8">
+  <title>كشف حساب - ${escapeHtml(client.display_name || '')}</title>
+  <style>
+    @page { size: A4; margin: 0; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: 'DejaVu Sans', 'Segoe UI', Tahoma, sans-serif;
+      direction: rtl;
+      text-align: right;
+      font-size: 11.5px;
+      color: #231f20;
+      margin: 0;
+      padding: 0;
+      min-height: 297mm;
+      display: flex;
+      flex-direction: column;
+      background: #ffffff;
+    }
+    .nt-header { direction: ltr; width: 100%; }
+    .nt-top-bar { background: #cc1e25; height: 22px; width: 100%; }
+    .nt-header-row { display: flex; align-items: stretch; width: 100%; }
+    .nt-brand-box {
+      width: 44%;
+      background: #cc1e25;
+      color: #fff;
+      padding: 10px 20px 14px;
+      text-align: center;
+      border-bottom: 5px solid #939598;
+      border-right: 6px solid #939598;
+      border-bottom-right-radius: 42px;
+    }
+    .nt-brand-name { font-size: 24px; font-weight: 800; letter-spacing: 1.5px; }
+    .nt-brand-sub { font-size: 10.5px; margin-top: 2px; }
+    .nt-title-box {
+      flex: 1;
+      padding: 14px 24px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      border-bottom: 1px solid #ececec;
+    }
+    .nt-title-en { font-size: 20px; color: #cc1e25; font-weight: 700; text-align: left; }
+    .nt-title-ar { font-size: 12px; color: #666; direction: rtl; text-align: right; margin-top: 3px; }
+    main { flex: 1; padding: 18px 28px 20px; }
+    .section-title {
+      font-size: 13px;
+      font-weight: bold;
+      color: #cc1e25;
+      margin: 10px 0 6px;
+      border-bottom: 1.5px solid #cc1e25;
+      padding-bottom: 3px;
+    }
+    table.info-table { width: 100%; border-collapse: collapse; margin-bottom: 14px; font-size: 11px; }
+    table.info-table th {
+      background: #f4f4f5; border: 1px solid #d4d4d8; padding: 6px 8px; width: 24%; text-align: right;
+    }
+    table.info-table td { border: 1px solid #d4d4d8; padding: 6px 8px; text-align: right; }
+    table.data-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 10.5px; }
+    table.data-table thead th {
+      background: #cc1e25; color: #fff; border: 1px solid #b51920; padding: 7px 5px; text-align: center;
+    }
+    table.data-table tbody td { border: 1px solid #d4d4d8; padding: 6px 5px; text-align: center; }
+    table.data-table tbody tr:nth-child(even) { background: #fafafa; }
+    .text-right { text-align: right !important; }
+    .total-strip { width: 100%; border-collapse: collapse; margin-top: 14px; }
+    .total-strip td { padding: 9px 14px; border: 1.5px solid #d4d4d8; font-weight: bold; font-size: 13px; }
+    .total-strip .lbl { background: #f8fafc; color: #334155; width: 55%; text-align: right; }
+    .total-strip .val { color: #cc1e25; font-size: 16px; text-align: center; }
+    .debt-banner {
+      margin-top: 14px;
+      border: 3px solid #cc1e25;
+      background: #fef2f2;
+      color: #b91c1c;
+      padding: 14px 18px;
+      text-align: center;
+    }
+    .debt-banner-label { font-size: 14px; font-weight: bold; margin-bottom: 4px; }
+    .debt-banner-val { font-size: 24px; font-weight: bold; }
+    .nt-footer { direction: ltr; width: 100%; margin-top: auto; }
+    .nt-footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      padding: 8px 28px 10px;
+    }
+    .nt-contact { font-size: 10px; color: #333; line-height: 1.65; }
+    .nt-contact-title { color: #cc1e25; font-weight: 700; font-size: 11px; }
+    .nt-sig { font-size: 22px; font-style: italic; font-weight: 700; color: #cc1e25; }
+    .nt-gray-bar { background: #939598; height: 3px; width: 100%; }
+    .nt-bottom-bar { background: #cc1e25; height: 22px; width: 100%; }
+  </style>
 </head>
-
 <body>
-    ${logoUri ? `<img src="${logoUri}" alt="Logo" style="width: 100px; height: auto; order: 1;">` : ''}
+  <div class="nt-header">
+    <div class="nt-top-bar"></div>
+    <div class="nt-header-row">
+      <div class="nt-brand-box">
+        <div class="nt-brand-name">NEW TRACK</div>
+        <div class="nt-brand-sub">print solution</div>
+        <div class="nt-brand-sub">In door - Out door</div>
+      </div>
+      <div class="nt-title-box">
+        <div class="nt-title-en">statements</div>
+        <div class="nt-title-ar">كشف حساب العميل — ${escapeHtml(client.display_name || '')}</div>
+      </div>
+    </div>
+  </div>
 
-    <header>
-        <h1>تقرير البيانات</h1>
-    </header>
+  <main>
+    <div class="section-title">بيانات العميل</div>
+    <table class="info-table">
+      <tbody>${clientInfoRowsHtml}</tbody>
+    </table>
 
-    <main>
-        <div class="client-info">
-            <h3>بيانات العميل</h3>
-            <table>
-                <tbody>
-                    ${clientInfoRowsHtml}
-                </tbody>
-            </table>
-        </div>
+    <div class="section-title">ملخص الحركات وأوامر الشغل</div>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>التاريخ</th>
+          <th>رقم الأمر / النوع</th>
+          <th>البيان / عنوان أمر الشغل</th>
+          <th>عدد الأصناف</th>
+          <th>إجمالي أمر الشغل</th>
+          <th>مبلغ الدفعة</th>
+        </tr>
+      </thead>
+      <tbody>${tableRowsHtml}</tbody>
+    </table>
 
-        <table class="statement-table">
-            <thead>
-                <tr>
-                    <th>تم الإنشاء في</th>
-                    <th>رقم امر الشغل</th>
-                    <th>البيان</th>
-                    <th>نوع الطباعة</th>
-                    <th>الخامة</th>
-                    <th>الارتفاع</th>
-                    <th>العرض</th>
-                    <th>اجمالي ط*ع</th>
-                    <th>الكمية</th>
-                    <th>اجمالي ك</th>
-                    <th>سعر المتر</th>
-                    <th>القيمة الاجمالية</th>
-                    <th>مبلغ الدفعة</th>
-                </tr>
-            </thead>
-            <tbody>
-                ${tableRowsHtml}
-            </tbody>
-        </table>
-    </main>
+    <table class="total-strip">
+      <tr>
+        <td class="lbl">إجمالي أوامر الشغل</td>
+        <td class="val">${escapeHtml(formatMoney(ordersTotal))} ج.م</td>
+      </tr>
+      ${paymentsTotal > 0 ? `<tr><td class="lbl">إجمالي الدفعات / الخصومات</td><td class="val" style="color:#15803d;">${escapeHtml(formatMoney(paymentsTotal))} ج.م</td></tr>` : ''}
+    </table>
 
-    <footer>
-        هذا التقرير تم إنشاؤه بواسطة النظام - ${escapeHtml(todayStr)}
-    </footer>
+    ${debtNum > 0 ? `<div class="debt-banner"><div class="debt-banner-label">إجمالي المديونية المستحقة على العميل</div><div class="debt-banner-val">${escapeHtml(formatMoney(debtNum))} ج.م</div></div>` : ''}
+  </main>
 
+  <div class="nt-footer">
+    <div class="nt-footer-inner">
+      <div class="nt-contact">
+        <div class="nt-contact-title">contact us</div>
+        <div>01005316168 - 01003090208</div>
+        <div><span style="color:#cc1e25;">&#9679;</span> 4 masjed elrahman st, gisr elsuez</div>
+        <div><span style="color:#cc1e25;">&#9993;</span> newtrack2018@gmail.com</div>
+      </div>
+      <div class="nt-sig">New Track</div>
+    </div>
+    <div class="nt-gray-bar"></div>
+    <div class="nt-bottom-bar"></div>
+  </div>
 </body>
 </html>`;
 }
