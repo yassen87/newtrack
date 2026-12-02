@@ -400,28 +400,102 @@ async function fetchStatementRows(client) {
   const db = getPool();
   if (!db) return [];
 
-  const [orderRows] = await db.query(
-    `SELECT o.created_at, o.id AS order_id,
-            (SELECT GROUP_CONCAT(oi.title SEPARATOR ' ، ') FROM order_items oi WHERE oi.order_id = o.id) AS title,
-            (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) AS items_count,
-            o.final_price AS total,
-            NULL AS amount
-     FROM orders o
-     WHERE o.user_id = ?`,
+  const [orders] = await db.query(
+    `SELECT id, final_price, created_at
+     FROM orders
+     WHERE user_id = ?`,
     [client.id]
   );
 
+  const orderIds = (orders || []).map((o) => o.id);
+  const itemsByOrder = {};
+  if (orderIds.length > 0) {
+    const [orderItems] = await db.query(
+      `SELECT oi.id, oi.order_id, oi.serial_number, oi.title, oi.print_type,
+              oi.height, oi.width, oi.size, oi.quantity, oi.total_quantity,
+              oi.price, oi.total, m.title AS material_title
+       FROM order_items oi
+       LEFT JOIN materials m ON m.id = oi.material_id
+       WHERE oi.order_id IN (?)
+       ORDER BY oi.serial_number ASC, oi.id ASC`,
+      [orderIds]
+    );
+    for (const it of orderItems || []) {
+      if (!itemsByOrder[it.order_id]) itemsByOrder[it.order_id] = [];
+      itemsByOrder[it.order_id].push(it);
+    }
+  }
+
   const [financeRows] = await db.query(
-    `SELECT created_at, NULL AS order_id, title, NULL AS items_count,
-            NULL AS total, amount
+    `SELECT id, type, title, amount, payment_method, created_at
      FROM finance_records
      WHERE user_id = ?`,
     [client.id]
   );
 
-  const combined = [...(orderRows || []), ...(financeRows || [])];
-  combined.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-  return combined;
+  const entries = [];
+  for (const o of orders || []) {
+    const total = Number(o.final_price || 0);
+    entries.push({
+      kind: 'order',
+      id: o.id,
+      order_id: o.id,
+      sort_ts: o.created_at ? new Date(o.created_at).getTime() : 0,
+      sort_tie: 1,
+      created_at: o.created_at,
+      total,
+      delta: -total,
+      items: itemsByOrder[o.id] || [],
+      title: (itemsByOrder[o.id] || []).map((i) => i.title).filter(Boolean).join(' ، '),
+      amount: null,
+    });
+  }
+
+  const pmLabels = { 1: 'نقدي', 2: 'فودافون كاش', 3: 'انستا بي', 4: 'خصم' };
+  for (const f of financeRows || []) {
+    const amt = Number(f.amount || 0);
+    const isIncome = Number(f.type) === 1;
+    entries.push({
+      kind: 'finance',
+      id: f.id,
+      order_id: null,
+      sort_ts: f.created_at ? new Date(f.created_at).getTime() : 0,
+      sort_tie: 2,
+      created_at: f.created_at,
+      is_income: isIncome,
+      title: f.title || (isIncome ? 'دفعة مالية' : 'مصروف'),
+      payment_method_label: pmLabels[Number(f.payment_method)] || '-',
+      amount: amt,
+      total: null,
+      delta: isIncome ? amt : -amt,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (b.sort_ts !== a.sort_ts) return b.sort_ts - a.sort_ts;
+    if (b.sort_tie !== a.sort_tie) return b.sort_tie - a.sort_tie;
+    return b.id - a.id;
+  });
+
+  // احتساب الرصيد بعد كل حركة رجوعاً من رصيد العميل الحالي
+  let running = Number(client.balance || 0);
+  for (const entry of entries) {
+    entry.balance_after = running;
+    running -= entry.delta;
+  }
+
+  return entries;
+}
+
+function formatBalanceMetaJs(bal) {
+  const rounded = Math.round(Number(bal || 0) * 100) / 100;
+  if (rounded < 0) {
+    return { label: `عليه ${formatMoney(Math.abs(rounded))} ج.م`, color: '#cc1e25' };
+  }
+  if (rounded > 0) {
+    return { label: `ليه ${formatMoney(rounded)} ج.م`, color: '#15803d' };
+  }
+  return { label: 'خالص (0.00 ج.م)', color: '#475569' };
 }
 
 function escapeHtml(str) {
@@ -458,45 +532,80 @@ function renderStatementHtml(client, rows) {
   let ordersTotal = 0;
   let paymentsTotal = 0;
 
-  const tableRowsHtml =
+  const entriesHtml =
     rows.length > 0
       ? rows
-          .map((r) => {
-            if (r.order_id) {
-              const ordTotal = Number(r.total || 0);
-              ordersTotal += ordTotal;
-              const itemsTitle = r.title ? ` — ${r.title}` : '';
-              return `<tr>
-                <td>${escapeHtml(formatDateOnly(r.created_at))}</td>
-                <td>#${escapeHtml(r.order_id)}</td>
-                <td class="text-right">أمر شغل #${escapeHtml(r.order_id)}${escapeHtml(itemsTitle)}</td>
-                <td>${escapeHtml(r.items_count || 0)}</td>
-                <td>${escapeHtml(formatMoney(ordTotal))} ج.م</td>
-                <td>-</td>
-              </tr>`;
+          .map((e) => {
+            const balMeta = formatBalanceMetaJs(e.balance_after);
+            if (e.kind === 'order') {
+              ordersTotal += Number(e.total || 0);
+              const itemsRows =
+                e.items && e.items.length > 0
+                  ? e.items
+                      .map((it, idx) => {
+                        const pt = PRINT_TYPES[Number(it.print_type)] || '-';
+                        return `<tr>
+                          <td>${escapeHtml(it.serial_number || idx + 1)}</td>
+                          <td class="text-right">${escapeHtml(it.title || '-')}</td>
+                          <td>${escapeHtml(pt)}</td>
+                          <td>${escapeHtml(it.material_title || '-')}</td>
+                          <td>${escapeHtml(it.height ?? '-')}</td>
+                          <td>${escapeHtml(it.width ?? '-')}</td>
+                          <td>${escapeHtml(it.size ?? '-')}</td>
+                          <td>${escapeHtml(it.quantity ?? '-')}</td>
+                          <td>${escapeHtml(it.total_quantity ?? '-')}</td>
+                          <td>${escapeHtml(formatMoney(it.price))}</td>
+                          <td style="font-weight:bold;">${escapeHtml(formatMoney(it.total))}</td>
+                        </tr>`;
+                      })
+                      .join('')
+                  : `<tr><td colspan="11">لا توجد أصناف</td></tr>`;
+
+              return `<div class="order-block">
+                <table class="order-head-table">
+                  <tr>
+                    <td style="width:24%;color:#0f172a;">أمر شغل #${escapeHtml(e.id)}</td>
+                    <td style="width:18%;color:#475569;text-align:center;">${escapeHtml(formatDateOnly(e.created_at))}</td>
+                    <td style="width:26%;color:#0f172a;text-align:center;">الإجمالي: ${escapeHtml(formatMoney(e.total))} ج.م</td>
+                    <td style="width:32%;text-align:left;color:${balMeta.color};">الرصيد بعد الأمر: ${escapeHtml(balMeta.label)}</td>
+                  </tr>
+                </table>
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>#</th><th>البيان</th><th>الطباعة</th><th>الخامة</th><th>الارتفاع</th>
+                      <th>العرض</th><th>ط*ع</th><th>الكمية</th><th>إجمالي ك</th><th>سعر المتر</th><th>الإجمالي</th>
+                    </tr>
+                  </thead>
+                  <tbody>${itemsRows}</tbody>
+                </table>
+              </div>`;
             }
 
-            const payVal = Number(r.amount || 0);
-            paymentsTotal += payVal;
-            return `<tr>
-              <td>${escapeHtml(formatDateOnly(r.created_at))}</td>
-              <td>دفعة / خصم</td>
-              <td class="text-right">${escapeHtml(r.title || 'دفعة مالية')}</td>
-              <td>-</td>
-              <td>-</td>
-              <td style="color:#15803d;font-weight:bold;">${escapeHtml(formatMoney(payVal))} ج.م</td>
-            </tr>`;
+            if (e.is_income) paymentsTotal += Number(e.amount || 0);
+            const sign = e.is_income ? '+' : '-';
+            const finColor = e.is_income ? '#15803d' : '#cc1e25';
+            return `<table class="finance-strip ${e.is_income ? '' : 'expense'}">
+              <tr>
+                <td style="width:16%;font-weight:bold;color:${finColor};">${e.is_income ? 'دفعة / خصم' : 'مصروف'}</td>
+                <td style="width:14%;color:#475569;text-align:center;">${escapeHtml(formatDateOnly(e.created_at))}</td>
+                <td style="width:28%;">${escapeHtml(e.title)} (${escapeHtml(e.payment_method_label || '-')})</td>
+                <td style="width:16%;font-weight:bold;text-align:center;color:${finColor};">${sign}${escapeHtml(formatMoney(e.amount))} ج.م</td>
+                <td style="width:26%;font-weight:bold;text-align:left;color:${balMeta.color};">بعد الحركة: ${escapeHtml(balMeta.label)}</td>
+              </tr>
+            </table>`;
           })
           .join('')
-      : `<tr><td colspan="6" style="text-align:center;padding:14px;color:#777;">لا توجد حركات مسجلة</td></tr>`;
+      : `<p style="text-align:center;color:#777;padding:14px;">لا توجد حركات مسجلة</p>`;
 
   const balanceNum = Number(client.balance || 0);
+  const currentBalMeta = formatBalanceMetaJs(balanceNum);
   const debtNum = balanceNum < 0 ? Math.abs(balanceNum) : 0;
 
   const customData = [
     ['اسم العميل', client.display_name || '-'],
     ['رقم تيلفون العميل', client.phone || client.whatsapp || '-'],
-    ['رصيد العميل الحالي', `${formatMoney(balanceNum)} ج.م`],
+    ['الرصيد الحالي', currentBalMeta.label],
     ['الفترة', `${formatDateOnly(client.created_at)} إلى ${todayStr}`],
   ];
 
@@ -516,7 +625,7 @@ function renderStatementHtml(client, rows) {
       font-family: 'DejaVu Sans', 'Segoe UI', Tahoma, sans-serif;
       direction: rtl;
       text-align: right;
-      font-size: 11.5px;
+      font-size: 11px;
       color: #231f20;
       margin: 0;
       padding: 0;
@@ -550,47 +659,55 @@ function renderStatementHtml(client, rows) {
     }
     .nt-title-en { font-size: 20px; color: #cc1e25; font-weight: 700; text-align: left; }
     .nt-title-ar { font-size: 12px; color: #666; direction: rtl; text-align: right; margin-top: 3px; }
-    main { flex: 1; padding: 18px 28px 20px; }
+    main { flex: 1; padding: 14px 24px 18px; }
     .section-title {
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: bold;
       color: #cc1e25;
-      margin: 10px 0 6px;
+      margin: 8px 0 6px;
       border-bottom: 1.5px solid #cc1e25;
       padding-bottom: 3px;
     }
-    table.info-table { width: 100%; border-collapse: collapse; margin-bottom: 14px; font-size: 11px; }
+    table.info-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 10.5px; }
     table.info-table th {
-      background: #f4f4f5; border: 1px solid #d4d4d8; padding: 6px 8px; width: 24%; text-align: right;
+      background: #f4f4f5; border: 1px solid #d4d4d8; padding: 5px 8px; width: 24%; text-align: right;
     }
-    table.info-table td { border: 1px solid #d4d4d8; padding: 6px 8px; text-align: right; }
-    table.data-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 10.5px; }
+    table.info-table td { border: 1px solid #d4d4d8; padding: 5px 8px; text-align: right; }
+    .order-block { margin: 10px 0; border: 1.5px solid #cbd5e1; page-break-inside: avoid; }
+    table.order-head-table { width: 100%; border-collapse: collapse; background: #f1f5f9; }
+    table.order-head-table td { padding: 6px 8px; border-bottom: 1.5px solid #cc1e25; font-size: 10.5px; font-weight: bold; }
+    table.data-table { width: 100%; border-collapse: collapse; font-size: 9.5px; }
     table.data-table thead th {
-      background: #cc1e25; color: #fff; border: 1px solid #b51920; padding: 7px 5px; text-align: center;
+      background: #cc1e25; color: #fff; border: 1px solid #b51920; padding: 5px 3px; text-align: center;
     }
-    table.data-table tbody td { border: 1px solid #d4d4d8; padding: 6px 5px; text-align: center; }
+    table.data-table tbody td { border: 1px solid #d4d4d8; padding: 5px 3px; text-align: center; }
     table.data-table tbody tr:nth-child(even) { background: #fafafa; }
+    table.finance-strip {
+      width: 100%; border-collapse: collapse; margin: 7px 0; border: 1.5px solid #15803d; background: #f0fdf4;
+    }
+    table.finance-strip.expense { border-color: #cc1e25; background: #fef2f2; }
+    table.finance-strip td { padding: 6px 8px; font-size: 10.5px; }
     .text-right { text-align: right !important; }
     .total-strip { width: 100%; border-collapse: collapse; margin-top: 14px; }
-    .total-strip td { padding: 9px 14px; border: 1.5px solid #d4d4d8; font-weight: bold; font-size: 13px; }
+    .total-strip td { padding: 8px 12px; border: 1.5px solid #d4d4d8; font-weight: bold; font-size: 12.5px; }
     .total-strip .lbl { background: #f8fafc; color: #334155; width: 55%; text-align: right; }
-    .total-strip .val { color: #cc1e25; font-size: 16px; text-align: center; }
+    .total-strip .val { color: #cc1e25; font-size: 15px; text-align: center; }
     .debt-banner {
-      margin-top: 14px;
+      margin-top: 12px;
       border: 3px solid #cc1e25;
       background: #fef2f2;
       color: #b91c1c;
-      padding: 14px 18px;
+      padding: 12px 16px;
       text-align: center;
     }
-    .debt-banner-label { font-size: 14px; font-weight: bold; margin-bottom: 4px; }
-    .debt-banner-val { font-size: 24px; font-weight: bold; }
+    .debt-banner-label { font-size: 13.5px; font-weight: bold; margin-bottom: 4px; }
+    .debt-banner-val { font-size: 22px; font-weight: bold; }
     .nt-footer { direction: ltr; width: 100%; margin-top: auto; }
     .nt-footer-inner {
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
-      padding: 8px 28px 10px;
+      padding: 8px 24px 10px;
     }
     .nt-contact { font-size: 10px; color: #333; line-height: 1.65; }
     .nt-contact-title { color: #cc1e25; font-weight: 700; font-size: 11px; }
@@ -621,20 +738,8 @@ function renderStatementHtml(client, rows) {
       <tbody>${clientInfoRowsHtml}</tbody>
     </table>
 
-    <div class="section-title">ملخص الحركات وأوامر الشغل</div>
-    <table class="data-table">
-      <thead>
-        <tr>
-          <th>التاريخ</th>
-          <th>رقم الأمر / النوع</th>
-          <th>البيان / عنوان أمر الشغل</th>
-          <th>عدد الأصناف</th>
-          <th>إجمالي أمر الشغل</th>
-          <th>مبلغ الدفعة</th>
-        </tr>
-      </thead>
-      <tbody>${tableRowsHtml}</tbody>
-    </table>
+    <div class="section-title">تفاصيل أوامر الشغل والحركات المالية والرصيد بعد كل حركة</div>
+    ${entriesHtml}
 
     <table class="total-strip">
       <tr>
