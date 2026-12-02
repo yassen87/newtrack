@@ -490,12 +490,12 @@ async function fetchStatementRows(client) {
 function formatBalanceMetaJs(bal) {
   const rounded = Math.round(Number(bal || 0) * 100) / 100;
   if (rounded < 0) {
-    return { label: `عليه ${formatMoney(Math.abs(rounded))} ج.م`, color: '#cc1e25' };
+    return { label: `عليه ${formatMoney(Math.abs(rounded))} ج.م`, color: '#111111' };
   }
   if (rounded > 0) {
     return { label: `ليه ${formatMoney(rounded)} ج.م`, color: '#15803d' };
   }
-  return { label: 'خالص (0.00 ج.م)', color: '#475569' };
+  return { label: 'خالص (0.00 ج.م)', color: '#111111' };
 }
 
 function escapeHtml(str) {
@@ -584,7 +584,7 @@ function renderStatementHtml(client, rows) {
 
             if (e.is_income) paymentsTotal += Number(e.amount || 0);
             const sign = e.is_income ? '+' : '-';
-            const finColor = e.is_income ? '#15803d' : '#cc1e25';
+            const finColor = e.is_income ? '#15803d' : '#111111';
             return `<table class="finance-strip ${e.is_income ? '' : 'expense'}">
               <tr>
                 <td style="width:16%;font-weight:bold;color:${finColor};">${e.is_income ? 'دفعة / خصم' : 'مصروف'}</td>
@@ -668,40 +668,40 @@ function renderStatementHtml(client, rows) {
     .section-title {
       font-size: 12.5px;
       font-weight: bold;
-      color: #cc1e25;
+      color: #111111;
       margin: 8px 0 6px;
-      border-bottom: 1.5px solid #cc1e25;
+      border-bottom: 1.5px solid #111111;
       padding-bottom: 3px;
     }
     table.info-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 10px; }
     table.info-table th {
-      background: #f8fafc; color: #475569; border: 1px solid #e2e8f0; padding: 5px 8px; width: 16%; text-align: right; font-weight: bold;
+      background: #f3f4f6; color: #111111; border: 1px solid #d1d5db; padding: 5px 8px; width: 16%; text-align: right; font-weight: bold;
     }
-    table.info-table td { border: 1px solid #e2e8f0; padding: 5px 8px; width: 34%; text-align: right; font-weight: bold; color: #0f172a; }
-    .order-block { margin: 10px 0; border: 1px solid #cbd5e1; page-break-inside: avoid; }
-    table.order-head-table { width: 100%; border-collapse: collapse; background: #f8fafc; }
-    table.order-head-table td { padding: 6px 8px; border-bottom: 1.5px solid #cc1e25; font-size: 10px; font-weight: bold; }
+    table.info-table td { border: 1px solid #d1d5db; padding: 5px 8px; width: 34%; text-align: right; font-weight: bold; color: #111111; }
+    .order-block { margin: 10px 0; border: 1px solid #9ca3af; page-break-inside: avoid; }
+    table.order-head-table { width: 100%; border-collapse: collapse; background: #f3f4f6; }
+    table.order-head-table td { padding: 6px 8px; border-bottom: 1.5px solid #111111; font-size: 10px; font-weight: bold; color: #111111; }
     table.data-table { width: 100%; border-collapse: collapse; font-size: 9px; }
     table.data-table thead th {
-      background: #cc1e25; color: #fff; border: 1px solid #b51920; padding: 5px 3px; text-align: center;
+      background: #111111; color: #fff; border: 1px solid #000000; padding: 5px 3px; text-align: center;
     }
-    table.data-table tbody td { border: 1px solid #e2e8f0; padding: 4.5px 3px; text-align: center; }
-    table.data-table tbody tr:nth-child(even) { background: #fafafa; }
+    table.data-table tbody td { border: 1px solid #d1d5db; padding: 4.5px 3px; text-align: center; color: #111111; }
+    table.data-table tbody tr:nth-child(even) { background: #f9fafb; }
     table.finance-strip {
       width: 100%; border-collapse: collapse; margin: 7px 0; border: 1px solid #86efac; border-right: 4px solid #16a34a; background: #f6fef9;
     }
-    table.finance-strip.expense { border-color: #fca5a5; border-right-color: #cc1e25; background: #fff8f8; }
-    table.finance-strip td { padding: 6px 8px; font-size: 10px; }
+    table.finance-strip.expense { border-color: #9ca3af; border-right-color: #111111; background: #f9fafb; }
+    table.finance-strip td { padding: 6px 8px; font-size: 10px; color: #111111; }
     .text-right { text-align: right !important; }
     .total-strip { width: 100%; border-collapse: collapse; margin-top: 14px; }
-    .total-strip td { padding: 8px 12px; border: 1.5px solid #d4d4d8; font-weight: bold; font-size: 12.5px; }
-    .total-strip .lbl { background: #f8fafc; color: #334155; width: 55%; text-align: right; }
-    .total-strip .val { color: #cc1e25; font-size: 15px; text-align: center; }
+    .total-strip td { padding: 8px 12px; border: 1px solid #9ca3af; font-weight: bold; font-size: 12.5px; }
+    .total-strip .lbl { background: #f3f4f6; color: #111111; width: 55%; text-align: right; }
+    .total-strip .val { color: #111111; font-size: 15px; text-align: center; }
     .debt-banner {
       margin-top: 12px;
-      border: 3px solid #cc1e25;
-      background: #fef2f2;
-      color: #b91c1c;
+      border: 2.5px solid #111111;
+      background: #f3f4f6;
+      color: #111111;
       padding: 12px 16px;
       text-align: center;
     }
